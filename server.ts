@@ -7,7 +7,7 @@ import { createServer as createViteServer } from 'vite';
 const app = express();
 const PORT = 3000;
 
-app.set('trust proxy', 1);
+app.set('trust proxy', false);
 app.use(express.json({ limit: '1mb' }));
 
 // ---------- HTML escape ----------
@@ -229,7 +229,10 @@ function ensureDefaultUsers(db: DBStructure): DBStructure {
   if (!db.sessions) db.sessions = [];
 
   if (db.users.length === 0) {
-    const adminPassword = process.env.ADMIN_PASSWORD || crypto.randomBytes(12).toString('base64url');
+    const adminPassword = process.env.ADMIN_PASSWORD;
+    if (!adminPassword) {
+      throw new Error('ADMIN_PASSWORD is required for initial administrator setup.');
+    }
     const adminEmail = (process.env.ADMIN_EMAIL || 'admin@example.com').toLowerCase().trim();
     const admin: User = {
       id: 1,
@@ -244,8 +247,8 @@ function ensureDefaultUsers(db: DBStructure): DBStructure {
     console.log('\n===========================================');
     console.log('🔐 СОЗДАН АККАУНТ РУКОВОДИТЕЛЯ');
     console.log('Email: ', adminEmail);
-    console.log('Пароль:', adminPassword);
-    console.log('Сохраните и смените при необходимости.');
+    console.log('Пароль задан через переменную окружения.');
+    
     console.log('===========================================\n');
   }
 
@@ -286,18 +289,50 @@ function requireManager(req: express.Request, res: express.Response, next: expre
   next();
 }
 
+// ---------- Login rate limit ----------
+const LOGIN_LIMIT = 5;
+const LOGIN_WINDOW = 15 * 60 * 1000;
+const loginAttempts = new Map<string, { count: number; expiresAt: number }>();
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [ip, attempt] of loginAttempts) {
+    if (attempt.expiresAt <= now) loginAttempts.delete(ip);
+  }
+}, 60_000).unref();
+
 // ---------- Auth routes ----------
 app.post('/api/login', async (req, res) => {
   try {
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    const currentTime = Date.now();
+    const attempt = loginAttempts.get(ip);
+
+    if (attempt && attempt.count >= LOGIN_LIMIT && attempt.expiresAt > currentTime) {
+      res.setHeader('Retry-After', String(Math.ceil((attempt.expiresAt - currentTime) / 1000)));
+      return res.status(429).json({ error: 'Слишком много попыток входа. Попробуйте позже.' });
+    }
+
     const { email, password } = req.body || {};
-    if (!email || !password) return res.status(400).json({ error: 'Email и пароль обязательны' });
+    if (typeof email !== 'string' || typeof password !== 'string' || !email || !password) {
+      return res.status(400).json({ error: 'Email и пароль обязательны' });
+    }
 
     const db = loadDatabase();
-    const user = (db.users || []).find(u => u.email === String(email).toLowerCase().trim());
-    if (!user) return res.status(401).json({ error: 'Неверный email или пароль' });
-    if (!verifyPassword(password, user.password_hash)) {
+    const user = (db.users || []).find(u => u.email === email.toLowerCase().trim());
+
+    if (!user || !verifyPassword(password, user.password_hash)) {
+      const count = attempt && attempt.expiresAt > currentTime ? attempt.count + 1 : 1;
+      loginAttempts.set(ip, {
+        count,
+        expiresAt: count >= LOGIN_LIMIT || count === 1
+          ? currentTime + LOGIN_WINDOW
+          : attempt!.expiresAt,
+      });
       return res.status(401).json({ error: 'Неверный email или пароль' });
     }
+
+    loginAttempts.delete(ip);
 
     const token = crypto.randomUUID();
     const now = new Date();
@@ -369,7 +404,14 @@ app.post('/api/users', requireManager, async (req, res) => {
     if (db.users.some(u => u.email === cleanEmail)) {
       return res.status(400).json({ error: 'Пользователь с таким email уже существует' });
     }
-    const nextId = db.users.length > 0 ? Math.max(...db.users.map(u => u.id)) + 1 : 1;
+    const nextId = Math.max(
+      0,
+      ...db.users.map(u => u.id),
+      ...[...db.requests, ...db.archived_requests].flatMap(r => [
+        r.assignee_id ?? 0,
+        r.requester_id ?? 0,
+      ]),
+    ) + 1;
     const user: User = {
       id: nextId,
       email: cleanEmail,
@@ -405,7 +447,7 @@ app.delete('/api/users/:id', requireManager, async (req, res) => {
 // ---------- Requests: helper ----------
 function canSeeRequest(user: User | null, req: Request, accessToken?: string): boolean {
   if (user?.role === 'manager') return true;
-  if (user?.role === 'executor' && (req.assignee_id === user.id || req.assignee === user.name)) return true;
+  if (user?.role === 'executor' && req.assignee_id === user.id) return true;
   if (user?.role === 'requester' && req.requester_email === user.email) return true;
   if (!user && accessToken && req.access_token === accessToken) return true;
   return false;
@@ -426,7 +468,7 @@ app.get('/api/requests', async (req, res) => {
     if (user?.role === 'manager') {
       // all
     } else if (user?.role === 'executor') {
-      requests = requests.filter(r => r.assignee_id === user.id || r.assignee === user.name);
+      requests = requests.filter(r => r.assignee_id === user.id);
     } else if (user?.role === 'requester') {
       requests = requests.filter(r => r.requester_email === user.email);
     } else if (accessToken) {
@@ -618,7 +660,7 @@ app.put('/api/requests/:id', requireAuth, async (req, res) => {
 
     // Access check
     const isManagerUser = user.role === 'manager';
-    const isAssignedExecutor = user.role === 'executor' && (existing.assignee_id === user.id || existing.assignee === user.name);
+    const isAssignedExecutor = user.role === 'executor' && existing.assignee_id === user.id;
     if (!isManagerUser && !isAssignedExecutor) {
       return res.status(403).json({ error: 'Доступ запрещён' });
     }
@@ -659,18 +701,48 @@ app.put('/api/requests/:id', requireAuth, async (req, res) => {
     const updatedStatus = (status || existing.status) as Request['status'];
 
     const cleanComment = manager_comment !== undefined ? escapeHtml(String(manager_comment).trim()) : existing.manager_comment;
-    const cleanAssignee = assignee !== undefined ? escapeHtml(String(assignee).trim()) : existing.assignee;
-    const newAssigneeId = assignee_id !== undefined ? assignee_id : existing.assignee_id;
+    if (!isManagerUser && (assignee_id !== undefined || assignee !== undefined)) {
+      return res.status(403).json({ error: 'Назначать исполнителя может только руководитель' });
+    }
+
+    if (assignee !== undefined) {
+      return res.status(400).json({ error: 'Используйте ID исполнителя' });
+    }
+
+    let cleanAssignee = existing.assignee;
+    let newAssigneeId = existing.assignee_id ?? null;
+
+    if (isManagerUser && assignee_id !== undefined) {
+      if (assignee_id === null) {
+        if (updatedStatus !== 'new') {
+          return res.status(400).json({ error: 'Нельзя снять исполнителя с назначенной заявки' });
+        }
+
+        cleanAssignee = '';
+        newAssigneeId = null;
+      } else {
+        const executor = Number.isSafeInteger(assignee_id)
+          ? db.users.find(u => u.id === assignee_id && u.role === 'executor')
+          : undefined;
+
+        if (!executor) {
+          return res.status(400).json({ error: 'Исполнитель не найден' });
+        }
+
+        cleanAssignee = escapeHtml(executor.name);
+        newAssigneeId = executor.id;
+      }
+    }
 
     const lifecycleUpdate: Partial<Request> = {};
 
     if (isManagerUser && statusChanged && updatedStatus === 'assigned') {
-      if (!cleanAssignee) return res.status(400).json({ error: 'Для статуса «Назначена» укажите исполнителя.' });
+      if (!db.users.some(u => u.id === newAssigneeId && u.role === 'executor')) return res.status(400).json({ error: 'Для статуса «Назначена» укажите исполнителя.' });
       lifecycleUpdate.assignee = cleanAssignee;
       lifecycleUpdate.assignee_id = newAssigneeId ?? null;
       lifecycleUpdate.assigned_at = now;
     }
-    if (isManagerUser && assignee !== undefined && !statusChanged) {
+    if (isManagerUser && assignee_id !== undefined) {
       lifecycleUpdate.assignee = cleanAssignee;
       lifecycleUpdate.assignee_id = newAssigneeId ?? null;
     }
@@ -764,6 +836,16 @@ app.get('/api/requests/:id/status-history', async (req, res) => {
   try {
     const id = parseInt(req.params.id, 10);
     const db = loadDatabase();
+    const foundRequest = db.requests.find(r => r.id === id) || db.archived_requests.find(r => r.id === id);
+    if (!foundRequest) return res.status(404).json({ error: 'Заявка не найдена' });
+
+    const user = getCurrentUser(req);
+    const accessToken = typeof req.query.accessToken === 'string' ? req.query.accessToken : undefined;
+
+    if (!canSeeRequest(user, foundRequest, accessToken)) {
+      return res.status(403).json({ error: 'Доступ запрещён' });
+    }
+
     const logs = db.request_status_log.filter(l => l.request_id === id).sort((a, b) => b.id - a.id);
     res.json(logs);
   } catch (error: any) {
@@ -776,6 +858,16 @@ app.get('/api/requests/:id/notifications', async (req, res) => {
   try {
     const id = parseInt(req.params.id, 10);
     const db = loadDatabase();
+    const foundRequest = db.requests.find(r => r.id === id) || db.archived_requests.find(r => r.id === id);
+    if (!foundRequest) return res.status(404).json({ error: 'Заявка не найдена' });
+
+    const user = getCurrentUser(req);
+    const accessToken = typeof req.query.accessToken === 'string' ? req.query.accessToken : undefined;
+
+    if (!canSeeRequest(user, foundRequest, accessToken)) {
+      return res.status(403).json({ error: 'Доступ запрещён' });
+    }
+
     const list = (db.notifications || []).filter(n => n.request_id === id).sort((a, b) => b.id - a.id);
     res.json(list);
   } catch (error: any) {
