@@ -454,6 +454,22 @@ function canSeeRequest(user: User | null, req: Request, accessToken?: string): b
 }
 
 // ---------- GET /api/requests ----------
+function requestForUser(request: Request, user: User | null): Request {
+  if (user?.role !== 'executor') return request;
+
+  const { access_token, ...visibleRequest } = request;
+  const parts = (request.requester_email || '').split('@');
+  if (parts.length !== 2 || !parts[0] || !parts[1]) {
+    return { ...visibleRequest, requester_email: '' };
+  }
+
+  const [local, domain] = parts;
+  const maskedLocal = local.length > 2
+    ? local[0] + '*'.repeat(local.length - 2) + local[local.length - 1]
+    : local[0] + '*';
+  return { ...visibleRequest, requester_email: `${maskedLocal}@${domain}` };
+}
+
 app.get('/api/requests', async (req, res) => {
   try {
     const status = req.query.status as string | undefined;
@@ -479,21 +495,7 @@ app.get('/api/requests', async (req, res) => {
 
     const sorted = [...requests].sort((a, b) => b.id - a.id);
 
-    // Mask email for non-managers
-    const secureRequests = sorted.map(r => {
-      if (user?.role === 'manager' || (accessToken && r.access_token === accessToken)) return r;
-      if (user?.role === 'requester' && r.requester_email === user.email) return r;
-      const email = r.requester_email || '';
-      const parts = email.split('@');
-      if (parts.length === 2) {
-        const [local, domain] = parts;
-        const maskedLocal = local.length > 2
-          ? local[0] + '*'.repeat(local.length - 2) + local[local.length - 1]
-          : local[0] + '*';
-        return { ...r, requester_email: `${maskedLocal}@${domain}` };
-      }
-      return r;
-    });
+    const secureRequests = sorted.map(request => requestForUser(request, user));
 
     const page = parseInt(req.query.page as string, 10);
     const limit = parseInt(req.query.limit as string, 10);
@@ -547,25 +549,25 @@ app.get('/api/requests/:id', async (req, res) => {
       return res.status(403).json({ error: 'Доступ запрещён' });
     }
 
-    res.json(foundRequest);
+    res.json(requestForUser(foundRequest, user));
   } catch (error: any) {
     res.status(500).json({ error: error.message });
   }
 });
 
 // ---------- Simulated email ----------
-function simulateEmailNotification(db: DBStructure, requestId: number, recipientEmail: string, subject: string, body: string) {
+function simulateEmailNotification(db: DBStructure, requestId: number, subject: string) {
   if (!db.notifications) db.notifications = [];
   const nextNotificationId = db.notifications.length > 0 ? Math.max(...db.notifications.map(item => item.id)) + 1 : 1;
   db.notifications.push({
     id: nextNotificationId,
     request_id: requestId,
-    recipient_email: recipientEmail,
+    recipient_email: '',
     subject,
-    body,
+    body: '',
     sent_at: new Date().toISOString(),
   });
-  console.log('\n✉️  [ИМИТАЦИЯ ПИСЬМА]', recipientEmail, '|', subject);
+  console.log(subject);
 }
 
 // ---------- POST create request (public + logged) ----------
@@ -593,7 +595,7 @@ app.post('/api/requests', async (req, res) => {
 
     const db = loadDatabase();
     const now = new Date().toISOString();
-    const nextId = db.requests.length > 0 ? Math.max(...db.requests.map(item => item.id)) + 1 : 1;
+    const nextId = Math.max(0, ...db.requests.map(item => item.id), ...db.archived_requests.map(item => item.id)) + 1;
     const accessToken = generateToken();
 
     const newRequest: Request = {
@@ -627,13 +629,7 @@ app.post('/api/requests', async (req, res) => {
       created_at: now,
     });
 
-    simulateEmailNotification(
-      db,
-      nextId,
-      cleanEmail,
-      `Ваша заявка #${nextId} получена: "${cleanTitle}"`,
-      `Здравствуйте, ${cleanName}!\n\nЗаявка #${nextId} создана.\nТокен доступа: ${accessToken}\n`,
-    );
+    simulateEmailNotification(db, nextId, `Заявка #${nextId} создана`);
 
     await queueSaveDatabase(db);
     res.status(201).json(newRequest);
@@ -770,11 +766,7 @@ app.put('/api/requests/:id', requireAuth, async (req, res) => {
         created_at: now,
       });
 
-      simulateEmailNotification(
-        db, id, existing.requester_email,
-        `Статус заявки #${id}: "${updatedStatus}"`,
-        `Комментарий: ${cleanComment || '—'}\n`,
-      );
+      simulateEmailNotification(db, id, `Статус заявки #${id}: "${updatedStatus}"`);
     }
 
     let responseRequest = db.requests[idx];
@@ -787,7 +779,7 @@ app.put('/api/requests/:id', requireAuth, async (req, res) => {
     }
 
     await queueSaveDatabase(db);
-    res.json(responseRequest);
+    res.json(requestForUser(responseRequest, user));
   } catch (error: any) {
     res.status(500).json({ error: error.message });
   }
@@ -869,7 +861,7 @@ app.get('/api/requests/:id/notifications', async (req, res) => {
     }
 
     const list = (db.notifications || []).filter(n => n.request_id === id).sort((a, b) => b.id - a.id);
-    res.json(list);
+    res.json(list.map(({ id, request_id, sent_at }) => ({ id, request_id, sent_at })));
   } catch (error: any) {
     res.status(500).json({ error: error.message });
   }
