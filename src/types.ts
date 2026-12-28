@@ -1,4 +1,4 @@
-﻿export type RequestStatus =
+export type RequestStatus =
   | 'new'
   | 'assigned'
   | 'in_progress'
@@ -17,6 +17,7 @@ export interface SupportRequest {
   status: RequestStatus;
   manager_comment: string;
   assignee: string;
+  assignee_id: number | null;
   assigned_at: string | null;
   accepted_at: string | null;
   completed_at: string | null;

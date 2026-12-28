@@ -1,4 +1,4 @@
-﻿import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect } from 'react';
 import { 
   Home, PlusCircle, List, Server, AlertCircle, Inbox, Activity, CheckCircle, Bell, Settings, Users, BarChart3, Clock, AlertTriangle, MoreHorizontal, UserCheck, Search, ChevronRight, ArrowLeft, MessageSquare, Calendar, Mail, User, Zap, Check, BookOpen, ShieldCheck, Database, ArrowUpRight, Info, Archive, LogOut
 } from 'lucide-react';
@@ -131,13 +131,13 @@ export default function App() {
   };
 
   const handleUpdateStatusAndComment = async (
-    id: number, status: RequestStatus, comment: string, assignee?: string
+    id: number, status: RequestStatus, comment: string, assigneeId?: number | null
   ): Promise<SupportRequest> => {
     const response = await fetch(`/api/requests/${id}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       credentials: 'include',
-      body: JSON.stringify({ status, manager_comment: comment, ...(assignee !== undefined ? { assignee } : {}) }),
+      body: JSON.stringify({ status, manager_comment: comment, ...(assigneeId !== undefined ? { assignee_id: assigneeId } : {}) }),
     });
     if (!response.ok) {
       let errMsg = 'Ошибка при обновлении заявки';
@@ -333,7 +333,7 @@ export default function App() {
                   onNavigateHome={() => setView('home')} />
               )}
               {view === 'requests_mine' && (
-                <RequestList requests={requests.filter(r => user.role === 'executor' ? r.assignee === user.name : r.requester_email === user.email)} mineFilterOnly={true}
+                <RequestList requests={requests.filter(r => user.role === 'executor' ? r.assignee_id === user.id : r.requester_email === user.email)}
                   onSelectRequest={(id) => { setSelectedRequestId(id); setDetailsSource('active'); setView('details_request'); }}
                   onNavigateHome={() => setView('home')} />
               )}
@@ -391,7 +391,7 @@ export default function App() {
                   onNavigateList={() => setView('requests_all')} />
               )}
               {view === 'details_request' && selectedRequest && (
-                <RequestDetails request={selectedRequest} readOnly={isArchivedDetails || user.role === 'requester'}
+                <RequestDetails request={selectedRequest} canAssign={user.role === "manager"} readOnly={isArchivedDetails || user.role === 'requester'}
                   onUpdateStatusAndComment={handleUpdateStatusAndComment}
                   onBackToList={() => { setView(isArchivedDetails ? 'requests_archive' : 'requests_all'); setSelectedRequestId(null); setDetailsSource('active'); }} />
               )}

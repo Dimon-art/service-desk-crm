@@ -1,4 +1,4 @@
-﻿import React, { useEffect, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ArrowLeft,
   User,
@@ -15,16 +15,12 @@ import {
 import { SupportRequest, RequestStatus } from '../types';
 import { ALL_STATUSES, getAllowedTransitions, getStatusOption } from '../lifecycle';
 
-const EXECUTORS = [
-  'Дмитрий Петров',
-  'Алексей Иванов',
-  'Мария Сидорова',
-  'Елена Козлова',
-];
+type Executor = { id: number; name: string; email: string; role: string };
 interface RequestDetailsProps {
   request: SupportRequest;
-  onUpdateStatusAndComment: (id: number, status: RequestStatus, comment: string, assignee?: string) => Promise<SupportRequest>;
+  onUpdateStatusAndComment: (id: number, status: RequestStatus, comment: string, assigneeId?: number | null) => Promise<SupportRequest>;
   onBackToList: () => void;
+  canAssign?: boolean;
   readOnly?: boolean;
 }
 
@@ -32,11 +28,40 @@ export default function RequestDetails({
   request,
   onUpdateStatusAndComment,
   onBackToList,
+  canAssign = false,
   readOnly = false,
 }: RequestDetailsProps) {
   const [selectedStatus, setSelectedStatus] = useState<RequestStatus>(request.status);
   const [commentText, setCommentText] = useState(request.manager_comment || '');
-  const [selectedAssignee, setSelectedAssignee] = useState(request.assignee || '');
+  const [selectedAssignee, setSelectedAssignee] = useState(request.assignee_id?.toString() || '');
+  const [executors, setExecutors] = useState<Executor[]>([]);
+  const [executorsLoading, setExecutorsLoading] = useState(false);
+  const [executorsError, setExecutorsError] = useState('');
+
+  useEffect(() => {
+    if (!canAssign || readOnly) return;
+    let active = true;
+    setExecutorsLoading(true);
+    setExecutorsError('');
+
+    fetch('/api/users', { credentials: 'include' })
+      .then(response => {
+        if (!response.ok) throw new Error('Не удалось загрузить исполнителей');
+        return response.json();
+      })
+      .then((users: Executor[]) => {
+        if (active) setExecutors(users.filter(u => u.role === 'executor'));
+      })
+      .catch(() => {
+        if (active) setExecutorsError('Не удалось загрузить исполнителей');
+      })
+      .finally(() => {
+        if (active) setExecutorsLoading(false);
+      });
+
+    return () => { active = false; };
+  }, [canAssign, readOnly]);
+
   const [isSaving, setIsSaving] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -44,16 +69,16 @@ export default function RequestDetails({
   useEffect(() => {
     setSelectedStatus(request.status);
     setCommentText(request.manager_comment || '');
-    setSelectedAssignee(request.assignee || '');
-  }, [request.id, request.status, request.manager_comment, request.assignee]);
+    setSelectedAssignee(request.assignee_id?.toString() || '');
+  }, [request.id, request.status, request.manager_comment, request.assignee_id]);
 
   const hasChanges =
     selectedStatus !== request.status ||
     commentText !== (request.manager_comment || '') ||
-    selectedAssignee !== (request.assignee || '');
+    (canAssign && selectedAssignee !== (request.assignee_id?.toString() || ''));
 
   const handleSave = async () => {
-    if (selectedStatus === 'assigned' && !selectedAssignee) {
+    if (canAssign && selectedStatus === 'assigned' && !selectedAssignee) {
       setError('Пожалуйста, выберите исполнителя.');
       return;
     }
@@ -62,7 +87,7 @@ export default function RequestDetails({
     setSaveSuccess(false);
 
     try {
-      await onUpdateStatusAndComment(request.id, selectedStatus, commentText, selectedAssignee);
+      await onUpdateStatusAndComment(request.id, selectedStatus, commentText, canAssign && selectedAssignee !== (request.assignee_id?.toString() || '') ? (selectedAssignee ? Number(selectedAssignee) : null) : undefined);
       setSaveSuccess(true);
       setTimeout(() => setSaveSuccess(false), 2000);
     } catch (err: any) {
@@ -299,13 +324,16 @@ export default function RequestDetails({
                               setSelectedStatus('assigned');
                             }
                           }}
-                          disabled={isSaving}
+                          disabled={isSaving || !canAssign || executorsLoading || !!executorsError}
                           className="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm outline-none focus:border-green-700 focus:ring-1 focus:ring-green-700"
                         >
-                          <option value="">Не назначен</option>
-                          {EXECUTORS.map((member) => (
-                            <option key={member} value={member}>
-                              {member}
+                          <option value="">{executorsLoading ? 'Загрузка...' : executorsError || 'Не назначен'}</option>
+                          {request.assignee_id != null && !executors.some(u => u.id === request.assignee_id) && (
+                            <option value={request.assignee_id}>{request.assignee}</option>
+                          )}
+                          {executors.map((member) => (
+                            <option key={member.id} value={member.id}>
+                              {member.name} ({member.email})
                             </option>
                           ))}
                         </select>
