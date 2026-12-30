@@ -1,9 +1,15 @@
-﻿services:
+services:
   service-desk-crm:
     build: .
-    container_name: service-desk-crm
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
+    environment:
+      SQLITE_PATH: /app/data/data.sqlite
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@example.com}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
     volumes:
-      - ./data.sqlite:/app/data.sqlite
+      - crm-data:/app/data
     restart: unless-stopped
+
+volumes:
+  crm-data:

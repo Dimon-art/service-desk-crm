@@ -200,11 +200,12 @@ export default function App() {
   };
 
   const handleUpdateStatusAndComment = async (
-    id: number, status: RequestStatus, comment: string, assigneeId: number | null | undefined, expectedUpdatedAt: string,
+    id: number, status: RequestStatus, comment: string | undefined, assigneeId: number | null | undefined, expectedUpdatedAt: string,
+    deadlineAt?: string,
   ) => {
     try {
       const updated = await saveRequest('/api/requests/' + id, 'PUT', {
-        status, manager_comment: comment, assignee_id: assigneeId, expectedUpdatedAt,
+        status, manager_comment: comment, assignee_id: assigneeId, expectedUpdatedAt, deadline_at: deadlineAt,
       });
       if (updated.status === 'closed') {
         setRequests(prev => prev.filter(item => item.id !== id));

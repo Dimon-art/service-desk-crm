@@ -25,6 +25,7 @@ export interface SupportRequest {
   confirmed_at: string | null;
   created_at: string;
   updated_at: string;
+  deadline_at: string | null;
   access_token?: string;
 }
 

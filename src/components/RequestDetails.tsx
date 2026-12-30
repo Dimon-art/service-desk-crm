@@ -13,16 +13,23 @@ import {
   UserCheck
 } from 'lucide-react';
 import { SupportRequest, RequestStatus } from '../types';
-import { isRequestOverdue } from '../requestSla';
+import { formatRequestDeadline, isRequestOverdue } from '../requestSla';
 import { ALL_STATUSES, getAllowedTransitions, getStatusOption } from '../lifecycle';
 
 interface RequestDetailsProps {
   request: SupportRequest;
-  onUpdateStatusAndComment: (id: number, status: RequestStatus, comment: string, assigneeId: number | null | undefined, expectedUpdatedAt: string) => Promise<SupportRequest>;
+  onUpdateStatusAndComment: (id: number, status: RequestStatus, comment: string | undefined, assigneeId: number | null | undefined, expectedUpdatedAt: string, deadlineAt?: string) => Promise<SupportRequest>;
   onBackToList: () => void;
   canAssign?: boolean;
   executors?: { id: number; name: string }[];
   readOnly?: boolean;
+}
+
+function deadlineInputValue(value: string | null): string {
+  if (value === null) return '';
+  const date = new Date(value);
+  const pad = (part: number) => String(part).padStart(2, '0');
+  return `${String(date.getFullYear()).padStart(4, '0')}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
 export default function RequestDetails({
@@ -37,13 +44,16 @@ export default function RequestDetails({
   const commentInput = useRef<HTMLTextAreaElement>(null);
   const [commentText, setCommentText] = useState(request.manager_comment || '');
   const [selectedAssignee, setSelectedAssignee] = useState(request.assignee_id?.toString() || '');
+  const [deadlineInput, setDeadlineInput] = useState(() => deadlineInputValue(request.deadline_at));
   const [isSaving, setIsSaving] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const [base, setBase] = useState(request);
 
+  const deadlineChanged = canAssign && deadlineInput !== deadlineInputValue(base.deadline_at);
   const hasChanges =
+    deadlineChanged ||
     selectedStatus !== base.status ||
     commentText !== (base.manager_comment || '') ||
     (canAssign && selectedAssignee !== (base.assignee_id?.toString() || ''));
@@ -54,6 +64,7 @@ export default function RequestDetails({
     setSelectedStatus(current.status);
     setCommentText(current.manager_comment || '');
     setSelectedAssignee(current.assignee_id?.toString() || '');
+    setDeadlineInput(deadlineInputValue(current.deadline_at));
   }
 
   useEffect(() => {
@@ -62,11 +73,21 @@ export default function RequestDetails({
 
   const handleSave = async () => {
     if (isSaving || hasConflict) return;
-    if (canAssign && selectedStatus === 'assigned' && !selectedAssignee) {
+    if (canAssign && selectedStatus !== base.status && selectedStatus === 'assigned' && !selectedAssignee) {
       setError('Пожалуйста, выберите исполнителя.');
       return;
     }
-    const comment = commentInput.current?.value ?? commentText;
+    let deadlineAt: string | undefined;
+    if (deadlineChanged) {
+      const date = new Date(deadlineInput);
+      if (!Number.isFinite(date.getTime()) || deadlineInputValue(date.toISOString()) !== deadlineInput) {
+        setError('Укажите корректные дату и время срока.');
+        return;
+      }
+      deadlineAt = date.toISOString();
+    }
+    const value = commentInput.current?.value ?? commentText;
+    const comment = value === (base.manager_comment || '') ? undefined : value;
     setIsSaving(true);
     setError(null);
     setSaveSuccess(false);
@@ -75,7 +96,7 @@ export default function RequestDetails({
       const assigneeId = canAssign && selectedAssignee !== (base.assignee_id?.toString() || '')
         ? (selectedAssignee ? Number(selectedAssignee) : null)
         : undefined;
-      const updated = await onUpdateStatusAndComment(request.id, selectedStatus, comment, assigneeId, base.updated_at);
+      const updated = await onUpdateStatusAndComment(request.id, selectedStatus, comment, assigneeId, base.updated_at, deadlineAt);
       resetDraft(updated);
       setSaveSuccess(true);
       setTimeout(() => setSaveSuccess(false), 2000);
@@ -360,6 +381,21 @@ export default function RequestDetails({
                     </div>
                   </div>
 
+                  {canAssign && (
+                    <div className="space-y-1.5 pt-2">
+                      <label htmlFor="request-deadline" className="block text-xs font-semibold text-slate-600">
+                        Срок выполнения
+                      </label>
+                      <input
+                        id="request-deadline"
+                        type="datetime-local"
+                        value={deadlineInput}
+                        onChange={event => setDeadlineInput(event.target.value)}
+                        disabled={isSaving}
+                        className="w-full rounded-lg border border-slate-200 bg-slate-50 p-2 text-sm"
+                      />
+                    </div>
+                  )}
                   <div className="space-y-1.5 pt-2">
                     <label className="text-[10px] font-extrabold text-slate-400 uppercase tracking-wider block">
                       Служебное примечание менеджера
@@ -450,15 +486,15 @@ export default function RequestDetails({
 
               <div className="flex justify-between border-b border-slate-800/50 pb-1.5">
                 <span className="text-slate-400 font-semibold">
-                  Нарушение SLA:
+                  Срок выполнения:
                 </span>
 
                 <span
                   className={`font-bold ${
-                    isOverdue ? 'text-[#D84A5A]' : 'text-emerald-500'
+                    isOverdue ? 'text-[#D84A5A]' : 'text-white'
                   }`}
                 >
-                  {isOverdue ? 'Да (Просрочено)' : 'Нет (В лимите)'}
+                  {formatRequestDeadline(request.deadline_at)}{isOverdue && ' · Просрочено'}
                 </span>
               </div>
 

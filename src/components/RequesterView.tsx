@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import { SupportRequest } from '../types';
 import { usePolling } from '../usePolling';
+import { formatRequestDeadline, isRequestOverdue } from '../requestSla';
 import { getStatusLabel } from '../statusLabels';
 
 interface RequesterViewProps {
@@ -179,6 +180,11 @@ export default function RequesterView({ requestId, accessToken }: RequesterViewP
               {request.requester_comment}
             </div>
           )}
+          <div className="flex items-center gap-2 text-sm">
+            <Clock className="w-4 h-4 text-slate-400" />
+            <span>Срок выполнения: {formatRequestDeadline(request.deadline_at)}</span>
+            {isRequestOverdue(request) && <span className="font-semibold text-red-700">Просрочено</span>}
+          </div>
           <div className="flex items-center gap-2 text-xs text-slate-400">
             <Clock className="w-3.5 h-3.5" />
             Создана: {new Date(request.created_at).toLocaleString('ru-RU')}

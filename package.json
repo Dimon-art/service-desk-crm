@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
-    "build": "vite build && esbuild server.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist/server.cjs",
+    "build": "vite build --outDir dist/public && esbuild server.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist/server.cjs && esbuild migrate-json.ts --bundle --platform=node --format=cjs --outfile=dist/migrate-json.cjs && esbuild sqlite-maintenance.ts --bundle --platform=node --format=cjs --outfile=dist/sqlite-maintenance.cjs",
     "start": "node dist/server.cjs",
     "clean": "rm -rf dist server.js data.sqlite",
     "lint": "tsc --noEmit"
