@@ -2,10 +2,12 @@ import React, { useState } from 'react';
 import { Inbox, Mail, Lock, AlertCircle, LogIn } from 'lucide-react';
 
 interface Props {
+  errorMessage?: string;
+  onRetryLogout?: () => void;
   onSuccess: () => void;
 }
 
-export default function LoginPage({ onSuccess }: Props) {
+export default function LoginPage({ onSuccess, errorMessage, onRetryLogout }: Props) {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
@@ -13,6 +15,7 @@ export default function LoginPage({ onSuccess }: Props) {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (loading) return;
     setError(null);
     setLoading(true);
     try {
@@ -46,10 +49,11 @@ export default function LoginPage({ onSuccess }: Props) {
           <p className="text-xs text-slate-500 mt-1">Service Desk CRM</p>
         </div>
 
-        {error && (
+        <a href="/" className="mb-4 inline-block text-xs underline">На главную</a>
+        {(error || errorMessage) && (
           <div className="mb-4 p-3 bg-red-50 border border-red-200 rounded-lg flex items-start gap-2 text-xs text-red-700">
             <AlertCircle className="w-4 h-4 flex-shrink-0 mt-0.5" />
-            <span>{error}</span>
+            <span>{error || errorMessage} {errorMessage && onRetryLogout && <button type="button" onClick={onRetryLogout} className="underline">Повторить выход</button>}</span>
           </div>
         )}
 

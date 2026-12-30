@@ -1,4 +1,4 @@
-﻿import React, { useMemo, useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   Inbox,
   Users,
@@ -19,11 +19,13 @@ import {
   UserCheck,
 } from 'lucide-react';
 import { SupportRequest, RequestStatus } from '../types';
+import { isRequestOverdue } from '../requestSla';
 import { STATUS_LABELS_PLURAL } from '../statusLabels';
 
 interface HomeViewProps {
   requests: SupportRequest[];
   archivedCount?: number;
+  hasData: boolean;
   globalSearch: string;
   onSelectRequest: (id: number) => void;
   onNavigate: (view: string) => void;
@@ -119,6 +121,7 @@ function formatDate(value: string) {
 export default function HomeView({
   requests,
   archivedCount = 0,
+  hasData,
   globalSearch,
   onSelectRequest,
   onNavigate,
@@ -148,18 +151,11 @@ export default function HomeView({
       new: requests.filter((r) => r.status === 'new').length,
       in_progress: requests.filter((r) => r.status === 'in_progress').length,
       need_info: requests.filter((r) => r.status === 'need_info').length,
+      awaiting_confirmation: requests.filter((r) => r.status === 'awaiting_confirmation').length,
       closed: archivedCount,
-      overdue: requests.filter((r) => {
-        const item = r as any;
-        const deadline = item.deadline || item.due_date || item.sla_deadline;
-
-        if (!deadline || r.status === 'closed') return false;
-
-        const date = new Date(deadline);
-        return !Number.isNaN(date.getTime()) && date.getTime() < Date.now();
-      }).length,
+      overdue: requests.filter(isRequestOverdue).length,
     };
-  }, [requests]);
+  }, [requests, archivedCount]);
 
   const recentRequests = filteredRequests.slice(0, 6);
 
@@ -176,31 +172,6 @@ export default function HomeView({
       }));
   }, [requests]);
 
-  const teamActive = requests.filter((request) => request.assignee).length;
-
-  const statCards = [
-    {
-      label: 'Всего заявок',
-      value: requests.length,
-      icon: <Inbox className="w-5 h-5" />,
-      action: () => setShowRecent(true),
-      footer: 'Открыть список заявок',
-    },
-    {
-      label: 'Активность команды',
-      value: activityItems.length || teamActive,
-      icon: <Users className="w-5 h-5" />,
-      action: () => onNavigate('team'),
-      footer: 'Событий по текущим заявкам',
-    },
-    {
-      label: 'Аналитика',
-      value: `${statusCounts.in_progress + statusCounts.need_info}`,
-      icon: <BarChart3 className="w-5 h-5" />,
-      action: () => onNavigate('analytics'),
-      footer: 'Перейти к аналитике',
-    },
-  ];
 
   const statusCards = [
     { key: 'new' as const, count: statusCounts.new },
@@ -261,9 +232,14 @@ export default function HomeView({
         </section>
 
         <div className="mt-4">
-          <h2 className="m-0 mb-2 text-lg font-bold tracking-[-0.25px]">
-            Статус заявок
-          </h2>
+          <div className="mb-2 flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
+            <h2 className="m-0 text-lg font-bold tracking-[-0.25px]">Статус заявок</h2>
+            <dl className="m-0 flex flex-wrap gap-x-4 gap-y-1 text-sm text-[#2C3835]">
+              <div className="flex gap-1"><dt>Всего заявок</dt><dd className="font-bold">{hasData ? requests.length + archivedCount : '—'}</dd></div>
+              <div className="flex gap-1"><dt>Активные заявки</dt><dd className="font-bold">{hasData ? requests.length : '—'}</dd></div>
+              <div className="flex gap-1"><dt>Ожидают подтверждения</dt><dd className="font-bold">{hasData ? statusCounts.awaiting_confirmation : '—'}</dd></div>
+            </dl>
+          </div>
 
           <section className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-5 gap-3">
             {statusCards.map(({ key, count }) => {
@@ -285,7 +261,7 @@ export default function HomeView({
                   </div>
 
                   <strong className="block mt-2 text-[26px] leading-none font-bold text-[#1B2925]">
-                    {count}
+                    {hasData ? count : '—'}
                   </strong>
                 </article>
               );
@@ -300,7 +276,7 @@ export default function HomeView({
               </div>
 
               <strong className="block mt-2 text-[26px] leading-none font-bold text-[#1B2925]">
-                {statusCounts.overdue}
+                {hasData ? statusCounts.overdue : '—'}
               </strong>
             </article>
           </section>
@@ -454,7 +430,8 @@ export default function HomeView({
               <h2 className="m-0 mb-4 text-lg font-bold">Аналитика</h2>
 
               <div className="flex items-end gap-2 h-[47px]">
-                {[statusCounts.new, statusCounts.in_progress, statusCounts.need_info, statusCounts.closed, statusCounts.overdue].map(
+                {!hasData && <p className="text-sm text-slate-500">Данные недоступны</p>}
+                {hasData && [statusCounts.new, statusCounts.in_progress, statusCounts.need_info, statusCounts.closed, statusCounts.overdue].map(
                   (value, index) => {
                     const max = Math.max(
                       statusCounts.new,

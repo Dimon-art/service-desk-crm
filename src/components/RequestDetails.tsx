@@ -13,14 +13,15 @@ import {
   UserCheck
 } from 'lucide-react';
 import { SupportRequest, RequestStatus } from '../types';
+import { isRequestOverdue } from '../requestSla';
 import { ALL_STATUSES, getAllowedTransitions, getStatusOption } from '../lifecycle';
 
-type Executor = { id: number; name: string; email: string; role: string };
 interface RequestDetailsProps {
   request: SupportRequest;
-  onUpdateStatusAndComment: (id: number, status: RequestStatus, comment: string, assigneeId?: number | null) => Promise<SupportRequest>;
+  onUpdateStatusAndComment: (id: number, status: RequestStatus, comment: string, assigneeId: number | null | undefined, expectedUpdatedAt: string) => Promise<SupportRequest>;
   onBackToList: () => void;
   canAssign?: boolean;
+  executors?: { id: number; name: string }[];
   readOnly?: boolean;
 }
 
@@ -29,59 +30,38 @@ export default function RequestDetails({
   onUpdateStatusAndComment,
   onBackToList,
   canAssign = false,
+  executors = [],
   readOnly = false,
 }: RequestDetailsProps) {
   const [selectedStatus, setSelectedStatus] = useState<RequestStatus>(request.status);
   const commentInput = useRef<HTMLTextAreaElement>(null);
   const [commentText, setCommentText] = useState(request.manager_comment || '');
   const [selectedAssignee, setSelectedAssignee] = useState(request.assignee_id?.toString() || '');
-  const [executors, setExecutors] = useState<Executor[]>([]);
-  const [executorsLoading, setExecutorsLoading] = useState(false);
-  const [executorsError, setExecutorsError] = useState('');
-
-  useEffect(() => {
-    if (!canAssign || readOnly) return;
-    let active = true;
-    setExecutorsLoading(true);
-    setExecutorsError('');
-
-    fetch('/api/users', { credentials: 'include' })
-      .then(response => {
-        if (!response.ok) throw new Error('Не удалось загрузить исполнителей');
-        return response.json();
-      })
-      .then((users: Executor[]) => {
-        if (active) setExecutors(users.filter(u => u.role === 'executor'));
-      })
-      .catch(() => {
-        if (active) setExecutorsError('Не удалось загрузить исполнителей');
-      })
-      .finally(() => {
-        if (active) setExecutorsLoading(false);
-      });
-
-    return () => { active = false; };
-  }, [canAssign, readOnly]);
-
   const [isSaving, setIsSaving] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
-    setSelectedStatus(request.status);
-    setSelectedAssignee(request.assignee_id?.toString() || '');
-  }, [request.id, request.status, request.manager_comment, request.assignee_id]);
-
-  useEffect(() => {
-    setCommentText(request.manager_comment || '');
-  }, [request.id, request.manager_comment]);
+  const [base, setBase] = useState(request);
 
   const hasChanges =
-    selectedStatus !== request.status ||
-    commentText !== (request.manager_comment || '') ||
-    (canAssign && selectedAssignee !== (request.assignee_id?.toString() || ''));
+    selectedStatus !== base.status ||
+    commentText !== (base.manager_comment || '') ||
+    (canAssign && selectedAssignee !== (base.assignee_id?.toString() || ''));
+  const hasConflict = hasChanges && base.updated_at !== request.updated_at;
+
+  function resetDraft(current: SupportRequest) {
+    setBase(current);
+    setSelectedStatus(current.status);
+    setCommentText(current.manager_comment || '');
+    setSelectedAssignee(current.assignee_id?.toString() || '');
+  }
+
+  useEffect(() => {
+    if (!hasChanges && !isSaving) resetDraft(request);
+  }, [request, hasChanges, isSaving]);
 
   const handleSave = async () => {
+    if (isSaving || hasConflict) return;
     if (canAssign && selectedStatus === 'assigned' && !selectedAssignee) {
       setError('Пожалуйста, выберите исполнителя.');
       return;
@@ -92,7 +72,11 @@ export default function RequestDetails({
     setSaveSuccess(false);
 
     try {
-      await onUpdateStatusAndComment(request.id, selectedStatus, comment, canAssign && selectedAssignee !== (request.assignee_id?.toString() || '') ? (selectedAssignee ? Number(selectedAssignee) : null) : undefined);
+      const assigneeId = canAssign && selectedAssignee !== (base.assignee_id?.toString() || '')
+        ? (selectedAssignee ? Number(selectedAssignee) : null)
+        : undefined;
+      const updated = await onUpdateStatusAndComment(request.id, selectedStatus, comment, assigneeId, base.updated_at);
+      resetDraft(updated);
       setSaveSuccess(true);
       setTimeout(() => setSaveSuccess(false), 2000);
     } catch (err: any) {
@@ -156,9 +140,10 @@ export default function RequestDetails({
     priorityDot = 'bg-[#4D83FF]';
   }
 
-  const assignee = request.assignee || 'Не назначен';
+  const assignee = executors.find(member => member.id === request.assignee_id)?.name
+    || request.assignee || 'Не назначен';
 
-  const isOverdue = request.status !== 'closed' && request.id % 5 === 0;
+  const isOverdue = isRequestOverdue(request);
 
   const formatDate = (dateString: string) => {
     try {
@@ -329,16 +314,16 @@ export default function RequestDetails({
                               setSelectedStatus('assigned');
                             }
                           }}
-                          disabled={isSaving || !canAssign || executorsLoading || !!executorsError}
+                          disabled={isSaving || !canAssign}
                           className="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm outline-none focus:border-green-700 focus:ring-1 focus:ring-green-700"
                         >
-                          <option value="">{executorsLoading ? 'Загрузка...' : executorsError || 'Не назначен'}</option>
+                          <option value="">{canAssign && executors.length === 0 ? 'Нет доступных исполнителей' : 'Не назначен'}</option>
                           {request.assignee_id != null && !executors.some(u => u.id === request.assignee_id) && (
-                            <option value={request.assignee_id}>{request.assignee}</option>
+                            <option value={request.assignee_id}>{request.assignee || `ID ${request.assignee_id}`}{canAssign ? ' (недоступен)' : ''}</option>
                           )}
                           {executors.map((member) => (
                             <option key={member.id} value={member.id}>
-                              {member.name} ({member.email})
+                              {member.name}
                             </option>
                           ))}
                         </select>
@@ -350,6 +335,7 @@ export default function RequestDetails({
                           <button
                             key={opt.value}
                             type="button"
+                            disabled={isSaving}
                             onClick={() => setSelectedStatus(opt.value)}
                             className={`w-full p-3 rounded-xl border text-left transition-all cursor-pointer ${
                               isSelected
@@ -382,6 +368,8 @@ export default function RequestDetails({
                       <MessageSquare className="absolute left-3.5 top-3 w-4 h-4 text-slate-400" />
                       <textarea
                         ref={commentInput}
+                        disabled={isSaving}
+                        maxLength={5000}
                         rows={4}
                         value={commentText}
                         onChange={(e) => setCommentText(e.target.value)}
@@ -398,7 +386,7 @@ export default function RequestDetails({
                   <label className="text-[10px] font-extrabold text-slate-400 uppercase tracking-wider block">
                     Комментарий менеджера
                   </label>
-                  <div className="bg-slate-50 border rounded-xl p-4 text-xs whitespace-pre-wrap">
+                  <div className="bg-slate-50 border rounded-xl p-4 text-xs whitespace-pre-wrap break-words">
                     {request.manager_comment}
                   </div>
                 </div>
@@ -408,7 +396,7 @@ export default function RequestDetails({
                   <h3 className="text-[10px] font-extrabold text-slate-400 uppercase tracking-wider">
                     Ответ заявителя
                   </h3>
-                  <div className="bg-slate-50 border rounded-xl p-4 text-xs whitespace-pre-wrap">
+                  <div className="bg-slate-50 border rounded-xl p-4 text-xs whitespace-pre-wrap break-words">
                     {request.requester_comment}
                   </div>
                 </div>
@@ -417,10 +405,18 @@ export default function RequestDetails({
 
             {!readOnly && (
               <div className="pt-4 border-t border-slate-100 mt-4">
+                {hasConflict && (
+                  <p role="alert" className="mb-3 text-xs text-amber-800">
+                    Заявка обновилась. Черновик сохранён в форме, применение изменений заблокировано.{' '}
+                    <button type="button" className="underline" onClick={() => resetDraft(request)}>
+                      Сбросить черновик и загрузить данные
+                    </button>
+                  </p>
+                )}
                 <button
                   type="button"
                   onClick={handleSave}
-                  disabled={isSaving || !hasChanges}
+                  disabled={isSaving || !hasChanges || hasConflict}
                   className="w-full inline-flex items-center justify-center gap-2 px-5 py-3 bg-[#4D83FF] hover:bg-blue-500 active:bg-blue-700 disabled:bg-blue-400 text-white font-bold rounded-xl text-xs transition shadow-md shadow-blue-500/10 cursor-pointer"
                 >
                   {isSaving ? 'Сохранение...' : saveSuccess ? 'Сохранено!' : 'Применить изменения'}

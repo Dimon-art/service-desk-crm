@@ -1,4 +1,4 @@
-﻿{
+{
     "compilerOptions":  {
                             "target":  "ES2022",
                             "experimentalDecorators":  true,
@@ -24,6 +24,6 @@
                             "noEmit":  true
                         },
     "exclude":  [
-                    "src/components/HomeView.redesign.before-compact.tsx"
+                    "src/components/*.before-*.tsx"
                 ]
 }

@@ -1,4 +1,4 @@
-﻿import CreateRequestForm from './CreateRequestForm';
+import CreateRequestForm from './CreateRequestForm';
 import { CreateRequestInput, SupportRequest } from '../types';
 
 export default function PublicCreateRequest() {
@@ -30,9 +30,6 @@ export default function PublicCreateRequest() {
       <CreateRequestForm
         onAddRequest={handleAddRequest}
         onNavigateHome={() => {
-          window.location.href = '/';
-        }}
-        onNavigateList={() => {
           window.location.href = '/';
         }}
       />

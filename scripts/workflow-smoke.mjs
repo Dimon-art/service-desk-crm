@@ -112,8 +112,24 @@ try {
   await request(path, 403, { method: 'PUT', cookie: requester, body: { status: 'assigned' } });
   await request(path, 400, { method: 'PUT', cookie: manager, body: { status: 'closed' } });
 
+  await request('/dashboard', 401);
+  const dashboard = async cookie => (await request('/dashboard', 200, { cookie })).data;
+  const beforeManager = await dashboard(manager);
+  assert.equal(beforeManager.requests.length, 2);
+  assert.equal(beforeManager.archivedCount, 0);
+  assert.equal(beforeManager.team.length, 2);
+  for (const member of beforeManager.team) assert.deepEqual(Object.keys(member).sort(), ['id', 'name', 'role']);
+  assert.deepEqual((await dashboard(worker)).requests, []);
+
   const assigned = await update(manager, 'assigned', { assignee_id: executor.id });
   assert.equal(assigned.assignee_id, executor.id);
+  const assignedDashboard = await dashboard(worker);
+  assert.deepEqual(assignedDashboard.requests.map(item => item.id), [ticket.id]);
+  assert.equal(Object.hasOwn(assignedDashboard.requests[0], 'access_token'), false);
+  assert.notEqual(assignedDashboard.requests[0].requester_email, ticket.requester_email);
+  assert.deepEqual(assignedDashboard.team, []);
+  assert.deepEqual(assignedDashboard.archivedRequests, []);
+
   const diagnostic = 'Started equipment diagnostics';
   await update(worker, 'in_progress', { manager_comment: diagnostic });
   for (const fields of [{}, { manager_comment: diagnostic }]) {
@@ -121,13 +137,28 @@ try {
       method: 'PUT', cookie: worker, body: { status: 'need_info', ...fields },
     });
   }
+  const { data: formSnapshot } = await request(path, 200, { cookie: worker });
+  const newerDiagnostic = 'Manager updated the diagnostics after the form loaded';
+  const interveningUpdate = await update(manager, 'in_progress', {
+    manager_comment: newerDiagnostic, expectedUpdatedAt: formSnapshot.updated_at,
+  });
+  assert.notEqual(interveningUpdate.updated_at, formSnapshot.updated_at);
+  await request(path, 409, {
+    method: 'PUT', cookie: worker,
+    body: { status: 'need_info', manager_comment: 'Stale draft', expectedUpdatedAt: formSnapshot.updated_at },
+  });
+  const { data: afterConflict } = await request(path, 200, { cookie: manager });
+  assert.deepEqual(afterConflict, interveningUpdate);
+  console.log('PASS stale form rejected after intervening write without overwriting it');
   const { data: beforeQuestion } = await request(path + tokenQuery, 200);
   assert.equal(beforeQuestion.status, 'in_progress');
-  assert.equal(beforeQuestion.manager_comment, diagnostic);
+  assert.equal(beforeQuestion.manager_comment, newerDiagnostic);
   await respond(400, { decision: 'confirmed' });
   const question = 'Please provide the asset number';
   const answer = 'Asset 42 & 43 > <button type="button">Test</button>';
-  const requested = await update(worker, 'need_info', { manager_comment: question });
+  const requested = await update(worker, 'need_info', {
+    manager_comment: question, expectedUpdatedAt: beforeQuestion.updated_at,
+  });
   assert.equal(requested.manager_comment, question);
   for (const { query, cookie } of [{ query: tokenQuery }, { query: '', cookie: worker }]) {
     const { data } = await request(path + query, 200, { cookie });
@@ -135,6 +166,7 @@ try {
     assert.equal(data.manager_comment, question);
   }
   await respond(400, { decision: 'rejected' });
+  await respond(409, { comment: answer, expectedUpdatedAt: beforeQuestion.updated_at });
   const information = await respond(200, { comment: answer, status: 'closed' });
   assert.equal(information.status, 'need_info');
   assert.equal(information.manager_comment, question);
@@ -170,6 +202,29 @@ try {
   assert.equal(confirmed.requester_comment, answer);
   await request(path, 403, { method: 'PUT', cookie: worker, body: { status: 'closed' } });
   await update(manager, 'closed');
+  const afterManager = await dashboard(manager);
+  assert.equal(afterManager.requests.length, beforeManager.requests.length - 1);
+  assert.equal(afterManager.archivedCount, beforeManager.archivedCount + 1);
+  assert.equal(afterManager.requests.length + afterManager.archivedCount,
+    beforeManager.requests.length + beforeManager.archivedCount);
+  assert.deepEqual(afterManager.archivedRequests.map(item => item.id), [ticket.id]);
+  const afterWorker = await dashboard(worker);
+  assert.deepEqual(afterWorker.requests, []);
+  assert.equal(afterWorker.archivedCount, 1);
+  assert.deepEqual(afterWorker.archivedRequests, []);
+  await request('/users', 201, {
+    method: 'POST', cookie: manager,
+    body: { name: 'Other Executor', email: 'second@example.test', password, role: 'executor' },
+  });
+  const otherWorker = await session('second@example.test');
+  const otherDashboard = await dashboard(otherWorker);
+  assert.deepEqual(otherDashboard.requests, []);
+  assert.equal(otherDashboard.archivedCount, 0);
+  assert.deepEqual(otherDashboard.team, []);
+  await request('/logout', 200, { method: 'POST', cookie: otherWorker });
+  await request('/dashboard', 401, { cookie: otherWorker });
+  console.log('PASS dashboard scope and counts, conflict protection and logged-out session');
+
   await respond(404, { decision: 'confirmed' });
 
   const { data: archived } = await request(path + tokenQuery, 200);
