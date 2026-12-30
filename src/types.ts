@@ -16,6 +16,7 @@ export interface SupportRequest {
   description: string;
   status: RequestStatus;
   manager_comment: string;
+  requester_comment?: string;
   assignee: string;
   assignee_id: number | null;
   assigned_at: string | null;

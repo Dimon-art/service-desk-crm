@@ -4,6 +4,8 @@ import fs from 'fs';
 import crypto from 'crypto';
 import { createServer as createViteServer } from 'vite';
 
+import { getAllowedTransitions } from './src/lifecycle';
+
 const app = express();
 const PORT = 3000;
 
@@ -78,6 +80,7 @@ export interface Request {
     | 'confirmed'
     | 'closed';
   manager_comment: string;
+  requester_comment?: string;
   assignee: string;
   assignee_id?: number | null;
   assigned_at: string | null;
@@ -647,7 +650,9 @@ app.put('/api/requests/:id', requireAuth, async (req, res) => {
 
     const validStatuses = ['new', 'assigned', 'in_progress', 'need_info', 'completed', 'awaiting_confirmation', 'confirmed', 'closed'];
     if (status && !validStatuses.includes(status)) return res.status(400).json({ error: 'Недопустимый статус' });
-    if (manager_comment && manager_comment.length > 5000) return res.status(400).json({ error: 'Комментарий до 5000 символов.' });
+    if (manager_comment !== undefined && (typeof manager_comment !== 'string' || manager_comment.length > 5000)) {
+      return res.status(400).json({ error: 'Комментарий должен быть строкой длиной до 5000 символов.' });
+    }
 
     const db = loadDatabase();
     const idx = db.requests.findIndex(r => r.id === id);
@@ -661,33 +666,12 @@ app.put('/api/requests/:id', requireAuth, async (req, res) => {
       return res.status(403).json({ error: 'Доступ запрещён' });
     }
 
-    // Executor limited transitions
-    if (!isManagerUser && status) {
-      const executorAllowed: Record<string, string[]> = {
-        assigned: ['in_progress'],
-        in_progress: ['completed', 'need_info'],
-        need_info: ['in_progress'],
-      };
-      const allowed = executorAllowed[existing.status] || [];
-      if (status !== existing.status && !allowed.includes(status)) {
-        return res.status(403).json({ error: `Исполнитель не может перевести заявку из "${existing.status}" в "${status}"` });
-      }
-    }
-
-    // Manager transitions
-    if (isManagerUser && status && status !== existing.status) {
-      const VALID_TRANSITIONS: Record<string, string[]> = {
-        new: ['assigned'],
-        assigned: ['in_progress'],
-        in_progress: ['need_info', 'completed'],
-        need_info: ['in_progress'],
-        completed: ['awaiting_confirmation'],
-        awaiting_confirmation: ['confirmed', 'in_progress'],
-        confirmed: ['closed'],
-        closed: [],
-      };
-      const allowed = VALID_TRANSITIONS[existing.status] || [];
+    if (status && status !== existing.status) {
+      const allowed = getAllowedTransitions(existing.status, user.role);
       if (!allowed.includes(status)) {
+        if (!isManagerUser) {
+          return res.status(403).json({ error: `Исполнитель не может перевести заявку из "${existing.status}" в "${status}"` });
+        }
         return res.status(400).json({ error: `Недопустимый переход из "${existing.status}" в "${status}". Разрешено: ${allowed.join(', ')}` });
       }
     }
@@ -697,6 +681,10 @@ app.put('/api/requests/:id', requireAuth, async (req, res) => {
     const updatedStatus = (status || existing.status) as Request['status'];
 
     const cleanComment = manager_comment !== undefined ? escapeHtml(String(manager_comment).trim()) : existing.manager_comment;
+    if (statusChanged && updatedStatus === 'need_info' && (!cleanComment.trim() || cleanComment === existing.manager_comment)) {
+      return res.status(400).json({ error: 'Укажите, какие сведения нужны от заявителя.' });
+    }
+
     if (!isManagerUser && (assignee_id !== undefined || assignee !== undefined)) {
       return res.status(403).json({ error: 'Назначать исполнителя может только руководитель' });
     }
@@ -789,32 +777,45 @@ app.put('/api/requests/:id', requireAuth, async (req, res) => {
 app.post('/api/requests/:id/requester-response', async (req, res) => {
   try {
     const id = parseInt(req.params.id, 10);
-    const { accessToken, decision, comment } = req.body || {};
-    if (!accessToken) return res.status(400).json({ error: 'Требуется токен доступа' });
-    if (!['confirmed', 'rejected'].includes(decision)) return res.status(400).json({ error: 'decision: confirmed или rejected' });
+    const { accessToken, comment, decision } = req.body || {};
+    if (typeof accessToken !== 'string' || !accessToken) {
+      return res.status(400).json({ error: 'Требуется токен доступа' });
+    }
 
     const db = loadDatabase();
     const idx = db.requests.findIndex(r => r.id === id);
     if (idx === -1) return res.status(404).json({ error: 'Заявка не найдена' });
     const existing = db.requests[idx];
     if (existing.access_token !== accessToken) return res.status(403).json({ error: 'Неверный токен' });
-    if (existing.status !== 'awaiting_confirmation') return res.status(400).json({ error: `Статус должен быть awaiting_confirmation` });
-
     const now = new Date().toISOString();
-    const newStatus: Request['status'] = decision === 'confirmed' ? 'confirmed' : 'in_progress';
-    const cleanComment = comment !== undefined ? escapeHtml(String(comment).trim()) : existing.manager_comment;
-
-    db.requests[idx] = { ...existing, status: newStatus, manager_comment: cleanComment, updated_at: now };
-    if (newStatus === 'confirmed') db.requests[idx].confirmed_at = now;
-
-    const nextLogId = db.request_status_log.length > 0 ? Math.max(...db.request_status_log.map(i => i.id)) + 1 : 1;
-    db.request_status_log.push({
-      id: nextLogId,
-      request_id: id,
-      status: newStatus,
-      note: decision === 'confirmed' ? 'Заявитель подтвердил' : 'Заявитель вернул в работу',
-      created_at: now,
-    });
+    if (decision === undefined && existing.status === 'need_info') {
+      if (typeof comment !== 'string' || !comment.trim() || comment.length > 5000) {
+        return res.status(400).json({ error: 'Введите ответ длиной до 5000 символов.' });
+      }
+      db.requests[idx] = {
+        ...existing,
+        requester_comment: escapeHtml(comment.trim()),
+        updated_at: now,
+      };
+    } else if (existing.status === 'awaiting_confirmation' && (decision === 'confirmed' || decision === 'rejected')) {
+      const status = decision === 'confirmed' ? 'confirmed' : 'in_progress';
+      db.requests[idx] = {
+        ...existing,
+        status,
+        updated_at: now,
+        ...(decision === 'confirmed' ? { confirmed_at: now } : {}),
+      };
+      const nextLogId = Math.max(0, ...db.request_status_log.map(item => item.id)) + 1;
+      db.request_status_log.push({
+        id: nextLogId,
+        request_id: id,
+        status,
+        note: decision === 'confirmed' ? 'Заявитель подтвердил' : 'Заявитель вернул в работу',
+        created_at: now,
+      });
+    } else {
+      return res.status(400).json({ error: 'Действие недоступно для текущего статуса заявки.' });
+    }
 
     await queueSaveDatabase(db);
     res.json(db.requests[idx]);

@@ -41,7 +41,8 @@ export default function RequesterView({ requestId, accessToken }: RequesterViewP
 
         const data: SupportRequest = await response.json();
         setRequest(data);
-        setComment(data.manager_comment || '');
+        setComment('');
+        setSuccessMessage(null);
       } catch (err: any) {
         setError(err.message || 'Ошибка загрузки заявки');
       } finally {
@@ -52,7 +53,8 @@ export default function RequesterView({ requestId, accessToken }: RequesterViewP
     load();
   }, [requestId, accessToken]);
 
-  const handleDecision = async (decision: 'confirmed' | 'rejected') => {
+  const handleResponse = async (decision?: 'confirmed' | 'rejected') => {
+    if (isSubmitting || (!decision && !comment.trim())) return;
     setIsSubmitting(true);
     setError(null);
     setSuccessMessage(null);
@@ -61,7 +63,7 @@ export default function RequesterView({ requestId, accessToken }: RequesterViewP
       const response = await fetch(`/api/requests/${requestId}/requester-response`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ accessToken, decision, comment }),
+        body: JSON.stringify({ accessToken, ...(decision ? { decision } : { comment }) }),
       });
 
       if (!response.ok) {
@@ -71,11 +73,12 @@ export default function RequesterView({ requestId, accessToken }: RequesterViewP
 
       const updated: SupportRequest = await response.json();
       setRequest(updated);
-      setSuccessMessage(
-        decision === 'confirmed'
-          ? 'Спасибо! Вы подтвердили выполнение работ. Менеджер закроет заявку.'
-          : 'Заявка возвращена в работу. Исполнитель продолжит решение проблемы.'
-      );
+      setComment('');
+      const decisionMessages = {
+        confirmed: 'Результат подтверждён. Руководитель закроет заявку.',
+        rejected: 'Заявка возвращена в работу.',
+      };
+      setSuccessMessage(decision ? decisionMessages[decision] : 'Дополнительная информация отправлена.');
     } catch (err: any) {
       setError(err.message || 'Ошибка отправки ответа');
     } finally {
@@ -105,7 +108,7 @@ export default function RequesterView({ requestId, accessToken }: RequesterViewP
 
   if (!request) return null;
 
-  const canConfirm = request.status === 'awaiting_confirmation' && !successMessage;
+  const needsInfo = request.status === 'need_info';
 
   return (
     <div className="min-h-screen bg-[#F6F8FB] text-[#14213D]">
@@ -144,13 +147,19 @@ export default function RequesterView({ requestId, accessToken }: RequesterViewP
             </div>
           )}
 
-          {request.manager_comment && (
+          {request.status !== 'closed' && request.manager_comment && (
             <div className="bg-amber-50 border border-amber-100 rounded-xl p-4 text-sm">
               <div className="flex items-center gap-2 text-[10px] font-bold text-slate-400 uppercase mb-2">
                 <MessageSquare className="w-3.5 h-3.5" />
-                Комментарий исполнителя
+                {needsInfo ? 'Запрос дополнительной информации' : 'Комментарий сотрудника'}
               </div>
               {request.manager_comment}
+            </div>
+          )}
+          {request.requester_comment && (
+            <div className="bg-slate-50 border rounded-xl p-4 text-sm whitespace-pre-wrap">
+              <h3 className="font-bold mb-2">Ваш ответ</h3>
+              {request.requester_comment}
             </div>
           )}
           <div className="flex items-center gap-2 text-xs text-slate-400">
@@ -170,21 +179,14 @@ export default function RequesterView({ requestId, accessToken }: RequesterViewP
           </div>
         )}
 
-        {canConfirm && (
+        {request.status === 'awaiting_confirmation' && (
           <div className="bg-white rounded-2xl p-6 shadow-md border space-y-4">
             <h3 className="font-bold">Подтвердите результат работ</h3>
-            <textarea
-              rows={3}
-              value={comment}
-              onChange={(e) => setComment(e.target.value)}
-              placeholder="Ваш комментарий (необязательно)..."
-              className="w-full px-4 py-3 bg-slate-50 border rounded-xl text-sm resize-none"
-            />
             <div className="flex flex-col sm:flex-row gap-3">
               <button
                 type="button"
                 disabled={isSubmitting}
-                onClick={() => handleDecision('confirmed')}
+                onClick={() => handleResponse('confirmed')}
                 className="flex-1 flex items-center justify-center gap-2 px-4 py-3 bg-[#049460] text-white font-bold rounded-xl text-sm disabled:opacity-60"
               >
                 <CheckCircle className="w-4 h-4" />
@@ -193,7 +195,7 @@ export default function RequesterView({ requestId, accessToken }: RequesterViewP
               <button
                 type="button"
                 disabled={isSubmitting}
-                onClick={() => handleDecision('rejected')}
+                onClick={() => handleResponse('rejected')}
                 className="flex-1 flex items-center justify-center gap-2 px-4 py-3 border font-bold rounded-xl text-sm disabled:opacity-60"
               >
                 <XCircle className="w-4 h-4 text-[#D84A5A]" />
@@ -203,12 +205,27 @@ export default function RequesterView({ requestId, accessToken }: RequesterViewP
           </div>
         )}
 
-        {!canConfirm && !successMessage && request.status !== 'awaiting_confirmation' && request.status !== 'closed' && (
-          <p className="text-sm text-slate-500 text-center bg-slate-50 rounded-xl p-4">
-            {request.status === 'confirmed'
-              ? 'Вы уже подтвердили выполнение. Ожидайте закрытия заявки менеджером.'
-              : 'Подтверждение результата пока недоступно для текущего статуса.'}
-          </p>
+        {needsInfo && (
+          <div className="bg-white rounded-2xl p-6 shadow-md border space-y-4">
+            <label htmlFor="requester-comment" className="block font-bold">Дополнительная информация</label>
+            <textarea
+              id="requester-comment"
+              rows={3}
+              maxLength={5000}
+              disabled={isSubmitting}
+              value={comment}
+              onChange={(e) => setComment(e.target.value)}
+              className="w-full px-4 py-3 bg-slate-50 border rounded-xl text-sm"
+            />
+            <button
+              type="button"
+              disabled={isSubmitting || !comment.trim()}
+              onClick={() => handleResponse()}
+              className="px-4 py-3 bg-[#049460] text-white font-bold rounded-xl text-sm disabled:opacity-60"
+            >
+              {isSubmitting ? 'Отправка…' : 'Отправить ответ'}
+            </button>
+          </div>
         )}
       </main>
     </div>

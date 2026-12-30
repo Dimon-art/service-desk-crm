@@ -23,8 +23,16 @@ export const ALL_STATUSES: RequestStatus[] = [
   'closed',
 ];
 
-export function getAllowedTransitions(status: RequestStatus): RequestStatus[] {
-  return VALID_TRANSITIONS[status] ?? [];
+const EXECUTOR_TRANSITIONS: Partial<Record<RequestStatus, RequestStatus[]>> = {
+  assigned: ['in_progress'],
+  in_progress: ['need_info', 'completed'],
+  need_info: ['in_progress'],
+};
+
+export function getAllowedTransitions(status: RequestStatus, role: 'manager' | 'executor' | 'requester'): RequestStatus[] {
+  if (role === 'manager') return VALID_TRANSITIONS[status] ?? [];
+  if (role === 'executor') return EXECUTOR_TRANSITIONS[status] ?? [];
+  return [];
 }
 
 const STATUS_DESCRIPTIONS: Record<RequestStatus, string> = {

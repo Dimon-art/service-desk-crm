@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   User,
@@ -32,6 +32,7 @@ export default function RequestDetails({
   readOnly = false,
 }: RequestDetailsProps) {
   const [selectedStatus, setSelectedStatus] = useState<RequestStatus>(request.status);
+  const commentInput = useRef<HTMLTextAreaElement>(null);
   const [commentText, setCommentText] = useState(request.manager_comment || '');
   const [selectedAssignee, setSelectedAssignee] = useState(request.assignee_id?.toString() || '');
   const [executors, setExecutors] = useState<Executor[]>([]);
@@ -68,9 +69,12 @@ export default function RequestDetails({
 
   useEffect(() => {
     setSelectedStatus(request.status);
-    setCommentText(request.manager_comment || '');
     setSelectedAssignee(request.assignee_id?.toString() || '');
   }, [request.id, request.status, request.manager_comment, request.assignee_id]);
+
+  useEffect(() => {
+    setCommentText(request.manager_comment || '');
+  }, [request.id, request.manager_comment]);
 
   const hasChanges =
     selectedStatus !== request.status ||
@@ -82,12 +86,13 @@ export default function RequestDetails({
       setError('Пожалуйста, выберите исполнителя.');
       return;
     }
+    const comment = commentInput.current?.value ?? commentText;
     setIsSaving(true);
     setError(null);
     setSaveSuccess(false);
 
     try {
-      await onUpdateStatusAndComment(request.id, selectedStatus, commentText, canAssign && selectedAssignee !== (request.assignee_id?.toString() || '') ? (selectedAssignee ? Number(selectedAssignee) : null) : undefined);
+      await onUpdateStatusAndComment(request.id, selectedStatus, comment, canAssign && selectedAssignee !== (request.assignee_id?.toString() || '') ? (selectedAssignee ? Number(selectedAssignee) : null) : undefined);
       setSaveSuccess(true);
       setTimeout(() => setSaveSuccess(false), 2000);
     } catch (err: any) {
@@ -132,7 +137,7 @@ export default function RequestDetails({
     },
   };
 
-  const allowedNext = getAllowedTransitions(request.status);
+  const allowedNext = getAllowedTransitions(request.status, canAssign ? 'manager' : 'executor');
   const availableStatusOptions = ALL_STATUSES
     .filter((status) => status === request.status || allowedNext.includes(status))
     .map((status) => ({
@@ -376,6 +381,7 @@ export default function RequestDetails({
                     <div className="relative">
                       <MessageSquare className="absolute left-3.5 top-3 w-4 h-4 text-slate-400" />
                       <textarea
+                        ref={commentInput}
                         rows={4}
                         value={commentText}
                         onChange={(e) => setCommentText(e.target.value)}
@@ -394,6 +400,16 @@ export default function RequestDetails({
                   </label>
                   <div className="bg-slate-50 border rounded-xl p-4 text-xs whitespace-pre-wrap">
                     {request.manager_comment}
+                  </div>
+                </div>
+              )}
+              {request.requester_comment && (
+                <div className="space-y-1.5">
+                  <h3 className="text-[10px] font-extrabold text-slate-400 uppercase tracking-wider">
+                    Ответ заявителя
+                  </h3>
+                  <div className="bg-slate-50 border rounded-xl p-4 text-xs whitespace-pre-wrap">
+                    {request.requester_comment}
                   </div>
                 </div>
               )}
