@@ -794,7 +794,7 @@ app.post('/api/requests/:id/requester-response', async (req, res) => {
       }
       db.requests[idx] = {
         ...existing,
-        requester_comment: escapeHtml(comment.trim()),
+        requester_comment: comment.trim(),
         updated_at: now,
       };
     } else if (existing.status === 'awaiting_confirmation' && (decision === 'confirmed' || decision === 'rejected')) {

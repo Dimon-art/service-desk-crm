@@ -126,7 +126,7 @@ try {
   assert.equal(beforeQuestion.manager_comment, diagnostic);
   await respond(400, { decision: 'confirmed' });
   const question = 'Please provide the asset number';
-  const answer = 'Synthetic asset 42';
+  const answer = 'Asset 42 & 43 > <button type="button">Test</button>';
   const requested = await update(worker, 'need_info', { manager_comment: question });
   assert.equal(requested.manager_comment, question);
   for (const { query, cookie } of [{ query: tokenQuery }, { query: '', cookie: worker }]) {

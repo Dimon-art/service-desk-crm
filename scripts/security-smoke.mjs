@@ -188,19 +188,20 @@ try {
   });
   await respond(403, { accessToken: nextTicket.access_token, comment: 'Wrong ticket' });
   for (const comment of [' ', {}, 'x'.repeat(5001)]) await respond(400, { comment });
+  const requesterComment = 'Asset A & B <details> >';
   const { data: answered } = await respond(200, {
-    comment: '  <details>  ', manager_comment: 'Overwrite attempt', status: 'closed',
+    comment: '  ' + requesterComment + '  ', manager_comment: 'Overwrite attempt', status: 'closed',
   });
   assert.equal(answered.status, 'need_info');
   assert.equal(answered.manager_comment, 'Please provide details');
-  assert.equal(answered.requester_comment, '&lt;details&gt;');
+  assert.equal(answered.requester_comment, requesterComment);
   const { data: resumed } = await request(path, 200, {
     method: 'PUT', cookie: worker,
     body: { status: 'in_progress', manager_comment: 'Work resumed', requester_comment: 'Overwrite attempt' },
   });
   assert.equal(resumed.status, 'in_progress');
   assert.equal(resumed.manager_comment, 'Work resumed');
-  assert.equal(resumed.requester_comment, '&lt;details&gt;');
+  assert.equal(resumed.requester_comment, requesterComment);
   console.log('PASS need_info response, independent comments and manual resumption');
 
   for (let attempt = 0; attempt < 5; attempt++) await login(email, 'invalid', 401);
