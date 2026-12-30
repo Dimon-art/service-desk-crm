@@ -176,6 +176,34 @@ try {
   await request('/requests/' + archivedId + tokenQuery, 403);
   console.log('PASS anonymous request list and single-ticket token scope');
 
+  const respond = (status, body) => request(path + '/requester-response', status, {
+    method: 'POST', body: { accessToken: ticket.access_token, ...body },
+  });
+  await respond(400, { comment: 'Too early' });
+  await request(path, 400, {
+    method: 'PUT', cookie: worker, body: { status: 'need_info', manager_comment: ' ' },
+  });
+  await request(path, 200, {
+    method: 'PUT', cookie: worker, body: { status: 'need_info', manager_comment: 'Please provide details' },
+  });
+  await respond(403, { accessToken: nextTicket.access_token, comment: 'Wrong ticket' });
+  for (const comment of [' ', {}, 'x'.repeat(5001)]) await respond(400, { comment });
+  const requesterComment = 'Asset A & B <details> >';
+  const { data: answered } = await respond(200, {
+    comment: '  ' + requesterComment + '  ', manager_comment: 'Overwrite attempt', status: 'closed',
+  });
+  assert.equal(answered.status, 'need_info');
+  assert.equal(answered.manager_comment, 'Please provide details');
+  assert.equal(answered.requester_comment, requesterComment);
+  const { data: resumed } = await request(path, 200, {
+    method: 'PUT', cookie: worker,
+    body: { status: 'in_progress', manager_comment: 'Work resumed', requester_comment: 'Overwrite attempt' },
+  });
+  assert.equal(resumed.status, 'in_progress');
+  assert.equal(resumed.manager_comment, 'Work resumed');
+  assert.equal(resumed.requester_comment, requesterComment);
+  console.log('PASS need_info response, independent comments and manual resumption');
+
   for (let attempt = 0; attempt < 5; attempt++) await login(email, 'invalid', 401);
   const blocked = await login(email, password, 429);
   assert.ok(Number(blocked.headers.get('retry-after')) > 0);
