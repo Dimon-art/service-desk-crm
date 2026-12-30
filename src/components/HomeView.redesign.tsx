@@ -153,7 +153,7 @@ export default function HomeView({
       need_info: requests.filter((r) => r.status === 'need_info').length,
       awaiting_confirmation: requests.filter((r) => r.status === 'awaiting_confirmation').length,
       closed: archivedCount,
-      overdue: requests.filter(isRequestOverdue).length,
+      overdue: requests.filter(request => isRequestOverdue(request)).length,
     };
   }, [requests, archivedCount]);
 

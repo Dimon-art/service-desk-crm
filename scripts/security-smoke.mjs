@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
 import { spawn, spawnSync } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { once } from 'node:events';
@@ -10,6 +11,7 @@ const cwd = await mkdtemp(join(tmpdir(), 'crm-smoke-'));
 const build = fileURLToPath(new URL('../dist/server.cjs', import.meta.url));
 const env = { ...process.env, NODE_ENV: 'production', ADMIN_EMAIL: 'admin@example.test' };
 delete env.ADMIN_PASSWORD;
+delete env.SQLITE_PATH;
 const password = 'synthetic-test-password';
 const port = 3001;
 const base = 'http://127.0.0.1:' + port;
@@ -22,6 +24,34 @@ try {
   assert.ok(bundle.includes(listener), 'Expected server listener in build');
   await writeFile(server, bundle.replace(listener, 'app.listen(' + port + ', "127.0.0.1"')
     .replace('Server on :${PORT}', 'Server on :' + port));
+  for (const [bytes, message] of [
+    [Buffer.from('{"requests":[]}'), /Legacy JSON storage detected/],
+    [Buffer.from('{"requests":['), /Legacy JSON storage detected/],
+    [Buffer.from('SQLite format 3\0invalid bytes'), /damaged or uses an unsupported schema/],
+    [Buffer.alloc(0), /damaged or is not a supported SQLite database/],
+  ]) {
+    const rejectedPath = join(cwd, 'rejected.sqlite');
+    await writeFile(rejectedPath, bytes);
+    const rejected = spawnSync(process.execPath, [server], {
+      cwd, env: { ...env, SQLITE_PATH: rejectedPath, ADMIN_PASSWORD: password }, encoding: 'utf8', timeout: 5000,
+    });
+    assert.equal(rejected.status, 1);
+    assert.match(rejected.stderr, message);
+    assert.deepEqual(await readFile(rejectedPath), bytes);
+  }
+  const foreignPath = join(cwd, 'foreign.sqlite');
+  const foreign = new DatabaseSync(foreignPath);
+  foreign.exec('CREATE TABLE unrelated (id INTEGER PRIMARY KEY)');
+  foreign.close();
+  const foreignBytes = await readFile(foreignPath);
+  const unsupported = spawnSync(process.execPath, [server], {
+    cwd, env: { ...env, SQLITE_PATH: foreignPath, ADMIN_PASSWORD: password }, encoding: 'utf8', timeout: 5000,
+  });
+  assert.equal(unsupported.status, 1);
+  assert.match(unsupported.stderr, /unsupported schema/);
+  assert.deepEqual(await readFile(foreignPath), foreignBytes);
+  console.log('PASS unsafe storage formats refused without modifying input');
+
   const empty = spawnSync(process.execPath, [server], { cwd, env, encoding: 'utf8', timeout: 5000 });
   assert.equal(empty.status, 1);
   assert.match(empty.stderr, /ADMIN_PASSWORD is required/);
@@ -101,34 +131,38 @@ try {
   console.log('PASS authenticated startup, access, notifications and assignment');
 
   const dbFile = join(cwd, 'data.sqlite');
-  const db = JSON.parse(await readFile(dbFile, 'utf8'));
   const legacyId = ticket.id + 1;
   const archivedId = legacyId + 10;
   const legacyToken = 'synthetic-legacy-token';
-  const legacy = {
-    ...db.requests.find(request => request.id === ticket.id),
-    id: legacyId,
-    status: 'assigned',
-    assignee: 'Former Executor',
-    access_token: legacyToken,
-  };
-  delete legacy.assignee_id;
-  db.requests.push(legacy);
-  db.archived_requests.push({
-    ...legacy, id: archivedId, status: 'closed', access_token: 'synthetic-archived-token',
-  });
-  const legacyNotification = {
-    id: Math.max(...db.notifications.map(notification => notification.id)) + 1,
-    request_id: legacyId,
-    recipient_email: legacy.requester_email,
-    subject: legacy.title,
-    body: legacy.requester_name + ' ' + legacyToken,
-    sent_at: legacy.created_at,
-  };
-  db.notifications.push(legacyNotification);
-  await writeFile(dbFile, JSON.stringify(db));
+  let legacyNotification;
+  const seed = new DatabaseSync(dbFile);
+  try {
+    assert.equal(seed.prepare('PRAGMA user_version').get().user_version, 2);
+    seed.exec('BEGIN IMMEDIATE');
+    const copyRequest = seed.prepare(`
+      INSERT INTO requests (
+        id, requester_name, requester_email, title, description, status, manager_comment,
+        assignee, created_at, updated_at, access_token
+      )
+      SELECT ?, requester_name, requester_email, title, description, ?, manager_comment,
+             ?, created_at, updated_at, ? FROM requests WHERE id = ?
+    `);
+    copyRequest.run(legacyId, 'assigned', 'Former Executor', legacyToken, ticket.id);
+    copyRequest.run(archivedId, 'closed', 'Former Executor', 'synthetic-archived-token', ticket.id);
+    legacyNotification = seed.prepare(`
+      INSERT INTO notifications (request_id, recipient_email, subject, body, sent_at)
+      SELECT id, requester_email, title, requester_name || ' ' || access_token, created_at
+      FROM requests WHERE id = ?
+      RETURNING id, sent_at
+    `).get(legacyId);
+    seed.exec('COMMIT');
+  } finally {
+    seed.close();
+  }
 
   const legacyPath = '/requests/' + legacyId;
+  const { data: legacyView } = await request(legacyPath + '?accessToken=' + legacyToken, 200);
+  assert.equal(legacyView.deadline_at, null);
   await request(legacyPath, 403, { cookie: worker });
   const { data: reassigned } = await request(legacyPath, 200, {
     method: 'PUT', cookie: manager, body: { assignee_id: executor.id },

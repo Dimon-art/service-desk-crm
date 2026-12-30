@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Search, ArrowLeft, Archive, ShieldAlert } from 'lucide-react';
 import { SupportRequest } from '../types';
+import { formatRequestDeadline } from '../requestSla';
 import { getStatusLabel } from '../statusLabels';
 
 interface ArchiveListProps {
@@ -92,13 +93,14 @@ export default function ArchiveList({
                   <th className="py-3 px-3">Автор</th>
                   <th className="py-3 px-3">Исполнитель</th>
                   <th className="py-3 px-3">Закрыта</th>
+                  <th className="py-3 px-3">Срок</th>
                   <th className="py-3 px-3">Статус</th>
                 </tr>
               </thead>
               <tbody>
                 {filtered.length === 0 ? (
                   <tr>
-                    <td colSpan={6} className="py-12 text-center text-slate-500">
+                    <td colSpan={7} className="py-12 text-center text-slate-500">
                       {requests.length === 0
                         ? 'Архив пуст — закрытые заявки появятся здесь'
                         : 'Ничего не найдено по запросу'}
@@ -119,6 +121,7 @@ export default function ArchiveList({
                       </td>
                       <td className="py-3 px-3">{req.assignee?.trim() || 'Не назначен'}</td>
                       <td className="py-3 px-3 text-slate-500">{formatDate(req.updated_at)}</td>
+                      <td className="py-3 px-3 text-slate-500">{formatRequestDeadline(req.deadline_at)}</td>
                       <td className="py-3 px-3">
                         <span className="px-2 py-0.5 rounded border text-[9px] font-bold uppercase bg-emerald-50 text-[#159570] border-emerald-200">
                           {getStatusLabel(req.status)}

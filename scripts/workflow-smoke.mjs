@@ -1,4 +1,6 @@
+import { isRequestOverdue } from '../src/requestSla.ts';
 import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
 import { spawn } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { once } from 'node:events';
@@ -14,7 +16,7 @@ const password = 'synthetic-workflow-password';
 const adminEmail = 'manager@example.test';
 const executorEmail = 'executor@example.test';
 const env = {
-  ...process.env, NODE_ENV: 'production', ADMIN_EMAIL: adminEmail, ADMIN_PASSWORD: password,
+  ...process.env, SQLITE_PATH: join(cwd, 'data.sqlite'), NODE_ENV: 'production', ADMIN_EMAIL: adminEmail, ADMIN_PASSWORD: password,
   NODE_PATH: fileURLToPath(new URL('../node_modules', import.meta.url)),
 };
 let child;
@@ -64,6 +66,7 @@ async function createTicket(title) {
     method: 'POST', body: {
       title, requester_name: 'Synthetic Requester',
       requester_email: 'requester@example.test', description: 'Synthetic workflow request',
+      deadline_at: '2099-01-01T00:00:00.000Z',
     },
   });
   return data;
@@ -85,6 +88,8 @@ try {
   const worker = await session(executorEmail);
   const ticket = await createTicket('Workflow ticket');
   const legacy = await createTicket('Legacy ticket');
+  assert.equal(Date.parse(ticket.deadline_at) - Date.parse(ticket.created_at), 72 * 60 * 60 * 1000);
+  assert.equal(ticket.deadline_at, new Date(Date.parse(ticket.created_at) + 72 * 60 * 60 * 1000).toISOString());
   const path = '/requests/' + ticket.id;
   const tokenQuery = '?accessToken=' + encodeURIComponent(ticket.access_token);
   const legacyPath = '/requests/' + legacy.id + '?accessToken=' + encodeURIComponent(legacy.access_token);
@@ -130,6 +135,52 @@ try {
   assert.deepEqual(assignedDashboard.team, []);
   assert.deepEqual(assignedDashboard.archivedRequests, []);
 
+  const initialDeadline = ticket.deadline_at;
+  const deadlineChoices = [36, 48].map(hours => new Date(Date.parse(ticket.created_at) + hours * 3600000).toISOString());
+  const [deadlineCandidate] = deadlineChoices;
+  for (const cookie of [worker, requester]) {
+    await request(path, 403, {
+      method: 'PUT', cookie, body: { deadline_at: deadlineCandidate, expectedUpdatedAt: assigned.updated_at },
+    });
+  }
+  await respond(403, { deadline_at: deadlineCandidate });
+  await request(path, 400, { method: 'PUT', cookie: manager, body: { deadline_at: deadlineCandidate } });
+  for (const deadline_at of ['2026-02-31T12:00:00Z', '2026-01-01T24:00:00Z', '2030-01-01T12:00', null,
+    new Date(Date.parse(ticket.created_at) - 1).toISOString()]) {
+    await request(path, 400, {
+      method: 'PUT', cookie: manager, body: { deadline_at, expectedUpdatedAt: assigned.updated_at },
+    });
+  }
+
+  const deadlineUpdates = await Promise.all(deadlineChoices.map(deadline_at => fetch(base + path, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', Cookie: manager },
+    body: JSON.stringify({ deadline_at: deadline_at.replace('Z', '+00:00'), expectedUpdatedAt: assigned.updated_at }),
+    signal: AbortSignal.timeout(5000),
+  })));
+  assert.deepEqual(deadlineUpdates.map(response => response.status).sort(), [200, 409]);
+  const deadlineWinner = await deadlineUpdates.find(response => response.ok).json();
+  const deadline = deadlineWinner.deadline_at;
+  assert.ok(deadlineChoices.includes(deadline));
+  assert.equal((await request(path, 200, { cookie: worker })).data.deadline_at, deadline);
+  assert.equal((await request(path + tokenQuery, 200)).data.deadline_at, deadline);
+  const deadlineHistoryPath = path + '/status-history' + tokenQuery;
+  const { data: deadlineHistory } = await request(deadlineHistoryPath, 200);
+  const deadlineEntries = deadlineHistory.filter(entry => entry.note?.startsWith('Срок изменён:'));
+  assert.equal(deadlineEntries.length, 1);
+  const { data: managerProfile } = await request('/me', 200, { cookie: manager });
+  assert.ok(deadlineEntries[0].note.includes(initialDeadline));
+  assert.ok(deadlineEntries[0].note.includes(deadline));
+  assert.ok(deadlineEntries[0].note.includes('ID ' + managerProfile.id));
+  assert.equal(deadlineEntries[0].created_at, deadlineWinner.updated_at);
+  const atDeadline = Date.parse(deadline);
+  assert.equal(isRequestOverdue(deadlineWinner, atDeadline - 1), false);
+  assert.equal(isRequestOverdue(deadlineWinner, atDeadline), false);
+  assert.equal(isRequestOverdue(deadlineWinner, atDeadline + 1), true);
+  assert.equal(isRequestOverdue({ ...deadlineWinner, deadline_at: null }, atDeadline + 1), false);
+  assert.equal((await dashboard(worker)).requests.filter(item => isRequestOverdue(item, atDeadline + 1)).length, 1);
+  console.log('PASS server-calculated 72 hours, role checks, deadline validation, audit and stale SLA writes');
+
   const diagnostic = 'Started equipment diagnostics';
   await update(worker, 'in_progress', { manager_comment: diagnostic });
   for (const fields of [{}, { manager_comment: diagnostic }]) {
@@ -160,6 +211,8 @@ try {
     manager_comment: question, expectedUpdatedAt: beforeQuestion.updated_at,
   });
   assert.equal(requested.manager_comment, question);
+  assert.equal(requested.deadline_at, deadline);
+  assert.equal(isRequestOverdue(requested, atDeadline + 1), true);
   for (const { query, cookie } of [{ query: tokenQuery }, { query: '', cookie: worker }]) {
     const { data } = await request(path + query, 200, { cookie });
     assert.equal(data.status, 'need_info');
@@ -171,8 +224,54 @@ try {
   assert.equal(information.status, 'need_info');
   assert.equal(information.manager_comment, question);
   assert.equal(information.requester_comment, answer);
+  assert.equal(information.deadline_at, deadline);
 
-  await update(worker, 'in_progress');
+  const historyPath = path + '/status-history' + tokenQuery;
+  const notificationPath = path + '/notifications' + tokenQuery;
+  const { data: historyBeforeFailure } = await request(historyPath, 200);
+  const { data: notificationsBeforeFailure } = await request(notificationPath, 200);
+  const fault = new DatabaseSync(join(cwd, 'data.sqlite'));
+  try {
+    fault.exec(`
+      CREATE TRIGGER reject_test_update BEFORE UPDATE ON requests
+      BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END;
+    `);
+    await request(path, 500, {
+      method: 'PUT', cookie: worker,
+      body: { status: 'in_progress', expectedUpdatedAt: information.updated_at },
+    });
+    await request(path, 500, {
+      method: 'PUT', cookie: manager,
+      body: { deadline_at: initialDeadline, expectedUpdatedAt: information.updated_at },
+    });
+    assert.deepEqual((await request(path + tokenQuery, 200)).data, information);
+    assert.deepEqual((await request(historyPath, 200)).data, historyBeforeFailure);
+    assert.deepEqual((await request(notificationPath, 200)).data, notificationsBeforeFailure);
+  } finally {
+    fault.exec('DROP TRIGGER IF EXISTS reject_test_update');
+    fault.close();
+  }
+  console.log('PASS failed request write rolls back status history and notification');
+
+  const options = {
+    method: 'PUT', cookie: worker,
+    body: { status: 'in_progress', expectedUpdatedAt: information.updated_at },
+  };
+  const competing = await Promise.all(['Concurrent A', 'Concurrent B'].map(manager_comment => {
+    return fetch(base + path, {
+      method: options.method,
+      headers: { 'Content-Type': 'application/json', Cookie: options.cookie },
+      body: JSON.stringify({ ...options.body, manager_comment }),
+      signal: AbortSignal.timeout(5000),
+    });
+  }));
+  assert.deepEqual(competing.map(response => response.status).sort(), [200, 409]);
+  const winner = await competing.find(response => response.ok).json();
+  assert.deepEqual((await request(path, 200, { cookie: worker })).data, winner);
+  const { data: historyAfterRace } = await request(historyPath, 200);
+  assert.equal(historyAfterRace.length, historyBeforeFailure.length + 1);
+  console.log('PASS same-version concurrent updates allow one writer');
+
   await update(worker, 'completed', { manager_comment: 'First result' });
   await request(path, 403, {
     method: 'PUT', cookie: worker, body: { status: 'awaiting_confirmation' },
@@ -202,6 +301,9 @@ try {
   assert.equal(confirmed.requester_comment, answer);
   await request(path, 403, { method: 'PUT', cookie: worker, body: { status: 'closed' } });
   await update(manager, 'closed');
+  await request(path, 404, {
+    method: 'PUT', cookie: manager, body: { deadline_at: initialDeadline, expectedUpdatedAt: confirmed.updated_at },
+  });
   const afterManager = await dashboard(manager);
   assert.equal(afterManager.requests.length, beforeManager.requests.length - 1);
   assert.equal(afterManager.archivedCount, beforeManager.archivedCount + 1);
@@ -229,11 +331,13 @@ try {
 
   const { data: archived } = await request(path + tokenQuery, 200);
   assert.equal(archived.status, 'closed');
+  assert.equal(archived.deadline_at, deadline);
+  assert.equal(isRequestOverdue(archived, atDeadline + 1), false);
+  assert.equal(afterManager.requests.filter(item => isRequestOverdue(item, atDeadline + 1)).length, 0);
   assert.equal(archived.manager_comment, result);
   assert.equal(archived.requester_comment, answer);
   const { data: archive } = await request('/archived-requests', 200, { cookie: manager });
   assert.deepEqual(archive.find(item => item.id === ticket.id), archived);
-  const historyPath = path + '/status-history' + tokenQuery;
   const { data: history } = await request(historyPath, 200);
   assert.ok(history.some(entry => entry.status === 'confirmed' && entry.note === 'Заявитель подтвердил'));
   assert.ok(history.some(entry => entry.status === 'in_progress' && entry.note === 'Заявитель вернул в работу'));

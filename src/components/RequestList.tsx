@@ -9,7 +9,7 @@ import {
 } from 'lucide-react';
 import { SupportRequest, RequestStatus } from '../types';
 import { getStatusLabel, STATUS_LABELS_PLURAL } from '../statusLabels';
-import { getRequestDeadline, isRequestOverdue } from '../requestSla';
+import { formatRequestDeadline, isRequestOverdue } from '../requestSla';
 import { ALL_STATUSES } from '../lifecycle';
 
 interface RequestListProps {
@@ -51,7 +51,7 @@ export default function RequestList({
 
     const assignee = executors.find(member => member.id === req.assignee_id)?.name
       || req.assignee?.trim() || 'Не назначен';
-    return { ...req, priority, assignee, deadline: getRequestDeadline(req), isOverdue: isRequestOverdue(req) };
+    return { ...req, priority, assignee, isOverdue: isRequestOverdue(req) };
   });
 
   const query = localSearch.toLowerCase().trim();
@@ -75,13 +75,6 @@ export default function RequestList({
 
     return matchesSearch && matchesStatus && matchesPriority && matchesAssignee;
   });
-
-  const formatDeadline = (date: Date, isOverdue: boolean) => {
-    if (isOverdue) {
-      return `Просрочен (${date.toLocaleDateString('ru-RU', { day: 'numeric', month: 'short' })})`;
-    }
-    return date.toLocaleDateString('ru-RU', { day: 'numeric', month: 'short', year: 'numeric' });
-  };
 
   return (
     <div className="space-y-5">
@@ -205,7 +198,7 @@ export default function RequestList({
                     </td>
                     <td className={`py-3 px-3 ${req.isOverdue ? 'text-[#D84A5A] font-bold' : ''}`}>
                       {req.isOverdue && <AlertTriangle className="w-3.5 h-3.5 inline" />}
-                      {formatDeadline(req.deadline, req.isOverdue)}
+                      {formatRequestDeadline(req.deadline_at)}{req.isOverdue && ' · Просрочено'}
                     </td>
                     <td className="py-3 px-2 text-right" onClick={(e) => e.stopPropagation()}>
                       <button onClick={() => setActiveMenuId(req.id)} className="p-1">
