@@ -1,4 +1,4 @@
-﻿import React, { useState } from 'react';
+import React, { useState } from 'react';
 import {
   Search,
   SlidersHorizontal,
@@ -8,13 +8,14 @@ import {
   ShieldAlert,
 } from 'lucide-react';
 import { SupportRequest, RequestStatus } from '../types';
-import { TEAM_MEMBERS } from '../App';
 import { getStatusLabel, STATUS_LABELS_PLURAL } from '../statusLabels';
+import { getRequestDeadline, isRequestOverdue } from '../requestSla';
 import { ALL_STATUSES } from '../lifecycle';
 
 interface RequestListProps {
   requests: SupportRequest[];
-  mineFilterOnly?: boolean;
+  onlyMine?: boolean;
+  executors?: { id: number; name: string }[];
   onSelectRequest: (id: number) => void;
   onNavigateHome: () => void;
 }
@@ -32,7 +33,8 @@ const STATUS_BADGE_CLASS: Record<RequestStatus, string> = {
 
 export default function RequestList({
   requests,
-  mineFilterOnly = false,
+  onlyMine = false,
+  executors = [],
   onSelectRequest,
   onNavigateHome,
 }: RequestListProps) {
@@ -47,21 +49,13 @@ export default function RequestList({
     if (req.id % 3 === 0) priority = 'Высокий';
     else if (req.id % 3 === 2) priority = 'Низкий';
 
-    const assignee = req.assignee?.trim() || 'Не назначен';
-    const createdDate = new Date(req.created_at);
-    let deadlineDate = new Date(createdDate.getTime() + 3 * 24 * 60 * 60 * 1000);
-    const isOverdue = req.status !== 'closed' && req.id % 5 === 0;
-    if (isOverdue) {
-      deadlineDate = new Date(createdDate.getTime() - 1 * 24 * 60 * 60 * 1000);
-    }
-
-    return { ...req, priority, assignee, deadline: deadlineDate, isOverdue };
+    const assignee = executors.find(member => member.id === req.assignee_id)?.name
+      || req.assignee?.trim() || 'Не назначен';
+    return { ...req, priority, assignee, deadline: getRequestDeadline(req), isOverdue: isRequestOverdue(req) };
   });
 
   const query = localSearch.toLowerCase().trim();
   const filteredRequests = extendedRequests.filter((req) => {
-    if (mineFilterOnly && req.assignee !== 'Дмитрий Петров') return false;
-
     const matchesSearch =
       req.title.toLowerCase().includes(query) ||
       req.requester_name.toLowerCase().includes(query) ||
@@ -77,7 +71,7 @@ export default function RequestList({
     }
 
     const matchesPriority = priorityFilter === 'all' || req.priority === priorityFilter;
-    const matchesAssignee = assigneeFilter === 'all' || req.assignee === assigneeFilter;
+    const matchesAssignee = assigneeFilter === 'all' || String(req.assignee_id ?? 'unlinked') === assigneeFilter;
 
     return matchesSearch && matchesStatus && matchesPriority && matchesAssignee;
   });
@@ -101,19 +95,19 @@ export default function RequestList({
             Вернуться на главную
           </button>
           <h2 className="text-base font-extrabold text-[#14213D] uppercase tracking-wider">
-            {mineFilterOnly
-              ? 'Мои персональные заявки (Исполнитель: Дмитрий Петров)'
+            {onlyMine
+              ? 'Мои заявки'
               : 'Все зарегистрированные заявки'}
           </h2>
           <p className="text-xs text-slate-400 font-light">
-            {mineFilterOnly
-              ? 'Список инцидентов, закрепленных за вашим профилем инженера.'
+            {onlyMine
+              ? 'Заявки, доступные в вашем профиле.'
               : 'Интегральный реестр входящих обращений в службу Service Desk.'}
           </p>
         </div>
         <div className="flex items-center gap-2 text-[10px] font-extrabold text-slate-400 font-mono bg-[#F6F8FB] border px-3 py-1.5 rounded-lg">
           <ShieldAlert className="w-3.5 h-3.5 text-[#4D83FF]" />
-          <span>ПАНЕЛЬ МЕНЕДЖЕРА SLA</span>
+          <span>СПИСОК ЗАЯВОК</span>
         </div>
       </div>
 
@@ -152,15 +146,16 @@ export default function RequestList({
               <option value="Средний">Средний</option>
               <option value="Низкий">Низкий</option>
             </select>
-            {!mineFilterOnly && (
+            {executors.length > 0 && (
               <select
                 value={assigneeFilter}
                 onChange={(e) => setAssigneeFilter(e.target.value)}
                 className="border rounded-lg px-2.5 py-1"
               >
                 <option value="all">Все исполнители</option>
-                {TEAM_MEMBERS.map((m) => (
-                  <option key={m.name} value={m.name}>{m.name}</option>
+                <option value="unlinked">Без ID исполнителя</option>
+                {executors.map((m) => (
+                  <option key={m.id} value={m.id}>{m.name}</option>
                 ))}
               </select>
             )}

@@ -18,7 +18,7 @@ import { CreateRequestInput, SupportRequest } from '../types';
 interface CreateRequestFormProps {
   onAddRequest: (input: CreateRequestInput) => Promise<SupportRequest>;
   onNavigateHome: () => void;
-  onNavigateList: () => void;
+  onNavigateList?: () => void;
 }
 
 export default function CreateRequestForm({
@@ -61,6 +61,7 @@ export default function CreateRequestForm({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmitting) return;
     setGeneralError(null);
     if (!validate()) return;
 
@@ -137,10 +138,10 @@ export default function CreateRequestForm({
             Создать еще одну заявку
           </button>
           <button
-            onClick={onNavigateList}
+            onClick={onNavigateList || onNavigateHome}
             className="px-4 py-2.5 bg-[#4D83FF] hover:bg-blue-500 text-white font-bold rounded-xl text-xs transition shadow-md shadow-blue-500/10"
           >
-            Перейти к списку заявок
+            {onNavigateList ? 'Перейти к списку заявок' : 'На главную'}
           </button>
         </div>
       </div>

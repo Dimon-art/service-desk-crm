@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { 
   Home, PlusCircle, List, Server, AlertCircle, Inbox, Activity, CheckCircle, Bell, Settings, Users, BarChart3, Clock, AlertTriangle, MoreHorizontal, UserCheck, Search, ChevronRight, ArrowLeft, MessageSquare, Calendar, Mail, User, Zap, Check, BookOpen, ShieldCheck, Database, ArrowUpRight, Info, Archive, LogOut
 } from 'lucide-react';
@@ -12,6 +12,7 @@ import RequestDetails from './components/RequestDetails';
 import RequesterView from './components/RequesterView';
 import ArchiveList from './components/ArchiveList';
 import LoginPage from './components/LoginPage';
+import { usePolling } from './usePolling';
 
 interface CurrentUser {
   id: number;
@@ -31,12 +32,18 @@ function getRequesterParams(): { requestId: number; accessToken: string } | null
   return null;
 }
 
-export const TEAM_MEMBERS = [
-  { name: 'Дмитрий Петров', role: 'Ведущий инженер', email: 'd.petrov@servicedesk.ru', avatar: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=100&q=80', status: 'online' },
-  { name: 'Алексей Иванов', role: 'Инженер поддержки L2', email: 'a.ivanov@servicedesk.ru', avatar: 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?auto=format&fit=crop&w=100&q=80', status: 'online' },
-  { name: 'Мария Сидорова', role: 'Специалист поддержки L1', email: 'm.sidorova@servicedesk.ru', avatar: 'https://images.unsplash.com/photo-1494790108377-be9c29b29330?auto=format&fit=crop&w=100&q=80', status: 'away' },
-  { name: 'Елена Козлова', role: 'Диспетчер обращений', email: 'e.kozlova@servicedesk.ru', avatar: 'https://images.unsplash.com/photo-1438761681033-6461ffad8d80?auto=format&fit=crop&w=100&q=80', status: 'offline' }
-];
+const VIEWS = ['home', 'requests_all', 'requests_mine', 'requests_archive', 'team', 'analytics', 'settings', 'create_request', 'details_request'] as const;
+type View = typeof VIEWS[number];
+
+function readPanelRoute() {
+  const params = new URLSearchParams(window.location.search);
+  const value = params.get('view');
+  const view = VIEWS.find(item => item === value) ?? 'home';
+  const id = Number(params.get('id'));
+  const source = params.get('source') === 'archive' ? 'archive' as const : 'active' as const;
+  const selectedId = view === 'details_request' && Number.isSafeInteger(id) && id > 0 ? id : null;
+  return { view, selectedId, source };
+}
 
 export default function App() {
   const requesterParams = getRequesterParams();
@@ -44,12 +51,18 @@ export default function App() {
   const [user, setUser] = useState<CurrentUser | null>(null);
   const [authChecked, setAuthChecked] = useState(false);
 
-  const [view, setView] = useState<'home' | 'requests_all' | 'requests_mine' | 'requests_archive' | 'team' | 'analytics' | 'settings' | 'create_request' | 'details_request'>('home');
+  const [route, setRoute] = useState(readPanelRoute);
+  const { view, selectedId: selectedRequestId, source: detailsSource } = route;
   const [requests, setRequests] = useState<SupportRequest[]>([]);
   const [archivedRequests, setArchivedRequests] = useState<SupportRequest[]>([]);
-  const [isArchiveLoading, setIsArchiveLoading] = useState(false);
-  const [detailsSource, setDetailsSource] = useState<'active' | 'archive'>('active');
-  const [selectedRequestId, setSelectedRequestId] = useState<number | null>(null);
+  const [archivedCount, setArchivedCount] = useState(0);
+  const [team, setTeam] = useState<{ id: number; name: string; role: string }[]>([]);
+  const [hasData, setHasData] = useState(false);
+  const [signingOut, setSigningOut] = useState(false);
+  const [sessionError, setSessionError] = useState('');
+  const sessionVersion = useRef(0);
+  const dataVersion = useRef(0);
+  const writes = useRef(0);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [globalSearch, setGlobalSearch] = useState('');
@@ -57,109 +70,160 @@ export default function App() {
   const [showNotifications, setShowNotifications] = useState(false);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
 
-  // Check auth on mount
-  useEffect(() => {
-    if (requesterParams) {
-      setAuthChecked(true);
-      return;
+  function navigate(next: View, selectedId: number | null = null, source: 'active' | 'archive' = 'active', replace = false) {
+    const params = new URLSearchParams({ token: 'manager' });
+    if (next !== 'home') params.set('view', next);
+    if (selectedId !== null) params.set('id', String(selectedId));
+    if (source === 'archive') params.set('source', source);
+    const url = '/?' + params;
+    if (url !== window.location.pathname + window.location.search) {
+      if (replace) window.history.replaceState(null, '', url);
+      else window.history.pushState(null, '', url);
     }
-    fetch('/api/me', { credentials: 'include' })
-      .then(r => r.ok ? r.json() : null)
-      .then(data => {
-        if (data) setUser(data);
-      })
-      .catch(() => {})
-      .finally(() => setAuthChecked(true));
+    setRoute({ view: next, selectedId, source });
+  }
+
+  useEffect(() => {
+    const restore = () => setRoute(readPanelRoute());
+    window.addEventListener('popstate', restore);
+    return () => window.removeEventListener('popstate', restore);
   }, []);
 
-  const fetchRequests = async () => {
-    setIsLoading(true);
-    setError(null);
+  async function checkSession(signal?: AbortSignal) {
+    const version = sessionVersion.current;
     try {
-      const response = await fetch('/api/requests', { credentials: 'include' });
-      if (!response.ok) {
-        if (response.status === 401) { setUser(null); return; }
-        throw new Error('Ошибка при загрузке заявок');
-      }
-      const data = await response.json();
-      setRequests(data);
-    } catch (err: any) {
-      setError(err.message || 'Ошибка соединения');
+      const response = await fetch('/api/me', { credentials: 'include', cache: 'no-store', signal });
+      const account = response.ok ? await response.json() : null;
+      if (!signal?.aborted && version === sessionVersion.current) setUser(account);
+    } catch {
+      if (!signal?.aborted && version === sessionVersion.current) setSessionError('Не удалось проверить сессию.');
     } finally {
-      setIsLoading(false);
+      if (!signal?.aborted && version === sessionVersion.current) setAuthChecked(true);
     }
-  };
-
-  const fetchArchivedRequests = async () => {
-    if (!user || user.role !== 'manager') { setArchivedRequests([]); return; }
-    setIsArchiveLoading(true);
-    try {
-      const response = await fetch('/api/archived-requests', { credentials: 'include' });
-      if (response.ok) {
-        setArchivedRequests(await response.json());
-      }
-    } catch (err) { console.error(err); }
-    finally { setIsArchiveLoading(false); }
-  };
+  }
 
   useEffect(() => {
-    if (user) { fetchRequests(); fetchArchivedRequests(); }
-  }, [user]);
+    if (requesterParams) return;
+    const controller = new AbortController();
+    void checkSession(controller.signal);
+    return () => controller.abort();
+  }, []);
 
-  const handleLogout = async () => {
-    try { await fetch('/api/logout', { method: 'POST', credentials: 'include' }); } catch {}
+  function clearSession() {
+    sessionVersion.current++;
     setUser(null);
     setRequests([]);
     setArchivedRequests([]);
+    setArchivedCount(0);
+    setTeam([]);
+    setHasData(false);
+    setIsLoading(true);
+    setError(null);
+    setGlobalSearch('');
+    setNotifications([]);
+    setShowNotifications(false);
+    setIsMobileMenuOpen(false);
+    navigate('home', null, 'active', true);
+  }
+
+  const refresh = usePolling(Boolean(user) && !signingOut && !requesterParams, async signal => {
+    if (!user || writes.current) return;
+    const version = sessionVersion.current;
+    const revision = dataVersion.current;
+    const current = () => !signal.aborted && version === sessionVersion.current && revision === dataVersion.current;
+    try {
+      const response = await fetch('/api/dashboard', { credentials: 'include', cache: 'no-store', signal });
+      if (!current()) return;
+      if (response.status === 401) {
+        clearSession();
+        return;
+      }
+      if (!response.ok) throw new Error('Не удалось обновить заявки');
+      const data = await response.json();
+      if (!current()) return;
+      if (data.userId !== user.id) {
+        clearSession();
+        return;
+      }
+      setRequests(data.requests);
+      setArchivedRequests(data.archivedRequests);
+      setArchivedCount(data.archivedCount);
+      setTeam(data.team);
+      setHasData(true);
+      setError(null);
+    } catch {
+      if (current()) setError('Не удалось обновить заявки. Повторите попытку.');
+    } finally {
+      if (current()) setIsLoading(false);
+    }
+  });
+
+  const handleLogout = async () => {
+    clearSession();
+    setSigningOut(true);
+    setSessionError('');
+    try {
+      const response = await fetch('/api/logout', { method: 'POST', credentials: 'include' });
+      if (!response.ok) throw new Error();
+    } catch {
+      setSessionError('Выход не подтверждён сервером. Повторите выход после восстановления связи.');
+    } finally {
+      setSigningOut(false);
+    }
   };
 
-  const handleAddRequest = async (input: CreateRequestInput): Promise<SupportRequest> => {
-    const response = await fetch('/api/requests', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      credentials: 'include',
-      body: JSON.stringify(input),
-    });
-    if (!response.ok) {
-      let errMsg = 'Ошибка при создании заявки';
-      try { errMsg = (await response.json()).error || errMsg; } catch { errMsg = `Ошибка сервера (${response.status})`; }
-      throw new Error(errMsg);
+  async function saveRequest(path: string, method: 'POST' | 'PUT', body: object) {
+    const version = sessionVersion.current;
+    dataVersion.current++;
+    writes.current++;
+    try {
+      const response = await fetch(path, {
+        method, credentials: 'include', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const data = await response.json();
+      if (version !== sessionVersion.current) throw new Error('Сессия изменилась.');
+      if (response.status === 401) clearSession();
+      if (!response.ok) throw new Error(data.error || 'Не удалось сохранить заявку.');
+      return data as SupportRequest;
+    } finally {
+      writes.current--;
+      dataVersion.current++;
     }
-    const created: SupportRequest = await response.json();
-    setRequests((prev) => [created, ...prev]);
+  }
+
+  const handleAddRequest = async (input: CreateRequestInput) => {
+    const created = await saveRequest('/api/requests', 'POST', input);
+    if (user?.role !== 'executor') setRequests(prev => [created, ...prev.filter(item => item.id !== created.id)]);
+    refresh();
     return created;
   };
 
   const handleUpdateStatusAndComment = async (
-    id: number, status: RequestStatus, comment: string, assigneeId?: number | null
-  ): Promise<SupportRequest> => {
-    const response = await fetch(`/api/requests/${id}`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      credentials: 'include',
-      body: JSON.stringify({ status, manager_comment: comment, ...(assigneeId !== undefined ? { assignee_id: assigneeId } : {}) }),
-    });
-    if (!response.ok) {
-      let errMsg = 'Ошибка при обновлении заявки';
-      try { errMsg = (await response.json()).error || errMsg; } catch { errMsg = `Ошибка сервера (${response.status})`; }
-      throw new Error(errMsg);
+    id: number, status: RequestStatus, comment: string, assigneeId: number | null | undefined, expectedUpdatedAt: string,
+  ) => {
+    try {
+      const updated = await saveRequest('/api/requests/' + id, 'PUT', {
+        status, manager_comment: comment, assignee_id: assigneeId, expectedUpdatedAt,
+      });
+      if (updated.status === 'closed') {
+        setRequests(prev => prev.filter(item => item.id !== id));
+        setArchivedRequests(prev => [updated, ...prev.filter(item => item.id !== id)]);
+        setArchivedCount(count => count + 1);
+        navigate('requests_archive');
+      } else {
+        setRequests(prev => prev.map(item => item.id === id ? updated : item));
+      }
+      return updated;
+    } finally {
+      refresh();
     }
-    const updated: SupportRequest = await response.json();
-    if (status === 'closed') {
-      setRequests((prev) => prev.filter((r) => r.id !== id));
-      setArchivedRequests((prev) => [updated, ...prev.filter((r) => r.id !== id)]);
-      setView('requests_archive');
-      setSelectedRequestId(null);
-      setDetailsSource('active');
-    } else {
-      setRequests((prev) => prev.map((r) => (r.id === id ? updated : r)));
-    }
-    return updated;
   };
 
   const selectedRequest =
     requests.find((r) => r.id === selectedRequestId) ||
     archivedRequests.find((r) => r.id === selectedRequestId);
+  const executors = team.filter(member => member.role === 'executor');
   const isArchivedDetails = detailsSource === 'archive' || selectedRequest?.status === 'closed';
 
   const handleNotificationClick = (id: number) => setNotifications(prev => prev.map(n => n.id === id ? { ...n, read: true } : n));
@@ -179,10 +243,10 @@ export default function App() {
   }
 
   if (!user) {
-    return <LoginPage onSuccess={() => {
-      fetch('/api/me', { credentials: 'include' })
-        .then(r => r.ok ? r.json() : null)
-        .then(data => data && setUser(data));
+    if (signingOut) return <p className="p-6" role="status">Завершение сеанса…</p>;
+    return <LoginPage errorMessage={sessionError} onRetryLogout={handleLogout} onSuccess={() => {
+      setSessionError('');
+      void checkSession();
     }} />;
   }
 
@@ -212,13 +276,13 @@ export default function App() {
                   { id: 'requests_all', icon: List, label: 'Все заявки' },
                   { id: 'requests_mine', icon: UserCheck, label: 'Мои заявки' },
                   ...(user.role === 'manager' ? [{ id: 'requests_archive', icon: Archive, label: 'Архив' }] : []),
-                  { id: 'team', icon: Users, label: 'Команда' },
+                  ...(user.role === 'manager' ? [{ id: 'team', icon: Users, label: 'Команда' }] : []),
                   { id: 'analytics', icon: BarChart3, label: 'Аналитика' },
                   { id: 'settings', icon: Settings, label: 'Настройки' },
                 ].map(({ id, icon: Icon, label }) => (
                   <button
                     key={id}
-                    onClick={() => { setView(id as any); setSelectedRequestId(null); if (id === 'requests_archive') fetchArchivedRequests(); }}
+                    onClick={() => { navigate(id as View); }}
                     className={`w-full flex items-center gap-3 px-3.5 py-2.5 text-xs font-semibold rounded-lg transition-all cursor-pointer ${
                       view === id ? 'bg-[#0F6C53] text-white shadow-md' : 'text-slate-400 hover:text-white hover:bg-white/10'
                     }`}
@@ -256,6 +320,7 @@ export default function App() {
             <button onClick={() => setIsMobileMenuOpen(!isMobileMenuOpen)} className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-600 md:hidden">
               <Inbox className="w-5 h-5 text-[#049460]" />
             </button>
+            <a href="/" aria-label="Публичная главная" className="text-[#049460]"><Home className="w-4 h-4" /></a>
             <h2 className="text-sm font-bold text-[#14213D] leading-tight flex items-center gap-1.5 uppercase tracking-wider">
               <span className="w-1.5 h-3 bg-[#049460] rounded-full inline-block" />
               {view === 'home' && 'Главная'}
@@ -288,7 +353,7 @@ export default function App() {
 
             <div className="flex items-center gap-2 border-l border-slate-200/80 pl-3">
               <button
-                onClick={() => { setView('create_request'); setSelectedRequestId(null); }}
+                onClick={() => { navigate('create_request'); }}
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#049460] hover:bg-[#078454] text-white font-bold rounded-lg text-xs transition shadow-md">
                 <PlusCircle className="w-3.5 h-3.5" />
                 <span className="hidden sm:inline">+ Создать заявку</span>
@@ -303,7 +368,7 @@ export default function App() {
               <AlertCircle className="w-4 h-4 flex-shrink-0 mt-0.5" />
               <div className="text-xs">
                 <span className="font-bold">Проблема:</span> {error}.
-                <button onClick={fetchRequests} className="ml-3 underline font-bold">Повторить</button>
+                <button onClick={refresh} className="ml-3 underline font-bold">Повторить</button>
               </div>
             </div>
           )}
@@ -317,44 +382,48 @@ export default function App() {
             <div>
               {view === 'home' && (
                 <HomeView
-                  requests={requests} archivedCount={archivedRequests.length} globalSearch={globalSearch}
-                  onSelectRequest={(id) => { setSelectedRequestId(id); setDetailsSource('active'); setView('details_request'); }}
+                  requests={requests} archivedCount={archivedCount} hasData={hasData} globalSearch={globalSearch}
+                  onSelectRequest={(id) => { navigate('details_request', id); }}
                   onNavigate={(v) => {
-                    if (v === 'create') setView('create_request');
-                    else if (v === 'list') setView('requests_all');
-                    else if (v === 'archive') { setView('requests_archive'); fetchArchivedRequests(); }
-                    else setView(v as any);
+                    if (v === 'create') navigate('create_request');
+                    else if (v === 'list') navigate('requests_all');
+                    else if (v === 'archive') navigate(user.role === 'manager' ? 'requests_archive' : 'requests_all');
+                    else navigate(v as View);
                   }}
                 />
               )}
-              {view === 'requests_all' && (
-                <RequestList requests={requests}
-                  onSelectRequest={(id) => { setSelectedRequestId(id); setDetailsSource('active'); setView('details_request'); }}
-                  onNavigateHome={() => setView('home')} />
+              {!hasData && (view === 'requests_all' || view === 'requests_mine' || view === 'requests_archive') && (
+                <p className="rounded-xl bg-white p-4 text-sm">Список заявок пока недоступен.</p>
               )}
-              {view === 'requests_mine' && (
-                <RequestList requests={requests.filter(r => user.role === 'executor' ? r.assignee_id === user.id : r.requester_email === user.email)}
-                  onSelectRequest={(id) => { setSelectedRequestId(id); setDetailsSource('active'); setView('details_request'); }}
-                  onNavigateHome={() => setView('home')} />
+              {view === 'requests_all' && hasData && (
+                <RequestList executors={executors} requests={requests}
+                  onSelectRequest={(id) => { navigate('details_request', id); }}
+                  onNavigateHome={() => navigate('home')} />
               )}
-              {view === 'requests_archive' && (
-                <ArchiveList requests={archivedRequests} isLoading={isArchiveLoading}
-                  onSelectRequest={(id) => { setSelectedRequestId(id); setDetailsSource('archive'); setView('details_request'); }}
-                  onNavigateHome={() => setView('home')} />
+              {view === 'requests_mine' && hasData && (
+                <RequestList onlyMine requests={requests.filter(r => user.role === 'executor' ? r.assignee_id === user.id : r.requester_email === user.email)}
+                  onSelectRequest={(id) => { navigate('details_request', id); }}
+                  onNavigateHome={() => navigate('home')} />
               )}
-              {view === 'team' && (
+              {view === 'requests_archive' && user.role === 'manager' && hasData && (
+                <ArchiveList requests={archivedRequests} isLoading={false}
+                  onSelectRequest={(id) => { navigate('details_request', id, 'archive'); }}
+                  onNavigateHome={() => navigate('home')} />
+              )}
+              {view === 'team' && user.role === 'manager' && (
                 <div className="bg-white rounded-2xl p-6 shadow-md border border-slate-100">
                   <h3 className="text-base font-bold text-[#14213D] mb-2 uppercase tracking-wider flex items-center gap-2">
                     <Users className="w-5 h-5 text-[#049460]" />Инженерный состав
                   </h3>
                   <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-4 mt-6">
-                    {TEAM_MEMBERS.map((m, idx) => (
-                      <div key={idx} className="bg-[#F6F8FB]/50 border border-slate-100 rounded-xl p-4">
+                    {team.length === 0 && <p className="text-sm text-slate-500">{hasData ? 'Сотрудники не найдены' : 'Данные команды недоступны'}</p>}
+                    {team.map(m => (
+                      <div key={m.id} className="bg-[#F6F8FB]/50 border border-slate-100 rounded-xl p-4">
                         <div className="flex items-center gap-3">
-                          <img src={m.avatar} className="w-11 h-11 rounded-full object-cover" alt={m.name} />
+                          <User className="w-7 h-7 text-[#049460]" aria-hidden="true" />
                           <div>
                             <h4 className="font-bold text-xs text-[#14213D]">{m.name}</h4>
-                            <p className="text-[10px] text-slate-400">{m.role}</p>
+                            <p className="text-[10px] text-slate-400">{m.role === 'manager' ? 'Руководитель' : 'Исполнитель'}</p>
                           </div>
                         </div>
                       </div>
@@ -369,7 +438,7 @@ export default function App() {
                   </h3>
                   <div className="p-4 bg-[#F6F8FB]/50 rounded-xl flex flex-col justify-center items-center h-64">
                     <Clock className="w-10 h-10 text-[#049460] mb-2" />
-                    <span className="font-bold text-xs text-[#14213D]">Всего обработано: {requests.length}</span>
+                    <span className="font-bold text-xs text-[#14213D]">Всего обработано: {hasData ? requests.length + archivedCount : '—'}</span>
                   </div>
                 </div>
               )}
@@ -379,7 +448,7 @@ export default function App() {
                     <Settings className="w-5 h-5 text-[#049460]" />Настройки
                   </h3>
                   <div className="mt-4 text-xs space-y-2">
-                    <div className="flex justify-between p-2 border-b border-slate-100"><span>СУБД:</span><span className="font-bold">SQLite</span></div>
+                    <div className="flex justify-between p-2 border-b border-slate-100"><span>СУБД:</span><span className="font-bold">JSON</span></div>
                     <div className="flex justify-between p-2 border-b border-slate-100"><span>Текущий пользователь:</span><span className="font-bold">{user.email}</span></div>
                     <div className="flex justify-between p-2"><span>Роль:</span><span className="font-bold">{roleLabel}</span></div>
                   </div>
@@ -387,13 +456,22 @@ export default function App() {
               )}
               {view === 'create_request' && (
                 <CreateRequestForm onAddRequest={handleAddRequest}
-                  onNavigateHome={() => setView('home')}
-                  onNavigateList={() => setView('requests_all')} />
+                  onNavigateHome={() => navigate('home')}
+                  onNavigateList={() => navigate('requests_all')} />
+              )}
+              {view === 'details_request' && !selectedRequest && (
+                <p className="rounded-xl bg-white p-4 text-sm">
+                  {hasData ? 'Заявка недоступна или больше не назначена вам.' : 'Не удалось загрузить заявку.'}{' '}
+                  <button className="underline" onClick={() => navigate('requests_all')}>К списку заявок</button>
+                </p>
+              )}
+              {((view === 'requests_archive' || view === 'team') && user.role !== 'manager') && (
+                <p className="rounded-xl bg-white p-4 text-sm">Раздел доступен руководителю. <button className="underline" onClick={() => navigate('home')}>На главную</button></p>
               )}
               {view === 'details_request' && selectedRequest && (
-                <RequestDetails request={selectedRequest} canAssign={user.role === "manager"} readOnly={isArchivedDetails || user.role === 'requester'}
+                <div key={selectedRequest.id}><RequestDetails request={selectedRequest} executors={executors} canAssign={user.role === "manager"} readOnly={isArchivedDetails || user.role === 'requester'}
                   onUpdateStatusAndComment={handleUpdateStatusAndComment}
-                  onBackToList={() => { setView(isArchivedDetails ? 'requests_archive' : 'requests_all'); setSelectedRequestId(null); setDetailsSource('active'); }} />
+                  onBackToList={() => { navigate(isArchivedDetails && user.role === 'manager' ? 'requests_archive' : 'requests_all'); }} /></div>
               )}
             </div>
           )}
@@ -419,9 +497,10 @@ export default function App() {
           <motion.div initial={{ opacity: 0, x: -100 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: -100 }}
             className="fixed inset-y-0 left-0 w-[260px] bg-[#063D31] text-slate-300 z-50 flex flex-col justify-between shadow-2xl md:hidden">
             <div className="p-3 space-y-1 mt-4">
-              <button onClick={() => { setView('home'); setIsMobileMenuOpen(false); }} className="w-full flex items-center gap-3 px-3.5 py-2.5 text-xs text-slate-300 hover:bg-white/10 rounded-lg"><Home className="w-4 h-4" />Главная</button>
-              <button onClick={() => { setView('requests_all'); setIsMobileMenuOpen(false); }} className="w-full flex items-center gap-3 px-3.5 py-2.5 text-xs text-slate-300 hover:bg-white/10 rounded-lg"><List className="w-4 h-4" />Все заявки</button>
-              <button onClick={() => { setView('requests_mine'); setIsMobileMenuOpen(false); }} className="w-full flex items-center gap-3 px-3.5 py-2.5 text-xs text-slate-300 hover:bg-white/10 rounded-lg"><UserCheck className="w-4 h-4" />Мои заявки</button>
+              <button onClick={() => { navigate('home'); setIsMobileMenuOpen(false); }} className="w-full flex items-center gap-3 px-3.5 py-2.5 text-xs text-slate-300 hover:bg-white/10 rounded-lg"><Home className="w-4 h-4" />Главная</button>
+              <button onClick={() => { navigate('requests_all'); setIsMobileMenuOpen(false); }} className="w-full flex items-center gap-3 px-3.5 py-2.5 text-xs text-slate-300 hover:bg-white/10 rounded-lg"><List className="w-4 h-4" />Все заявки</button>
+              <button onClick={() => { navigate('requests_mine'); setIsMobileMenuOpen(false); }} className="w-full flex items-center gap-3 px-3.5 py-2.5 text-xs text-slate-300 hover:bg-white/10 rounded-lg"><UserCheck className="w-4 h-4" />Мои заявки</button>
+              {user.role === 'manager' && <button onClick={() => { navigate('requests_archive'); setIsMobileMenuOpen(false); }} className="w-full px-3.5 py-2.5 text-left text-xs rounded-lg hover:bg-white/10">Архив</button>}
               <button onClick={() => { handleLogout(); setIsMobileMenuOpen(false); }} className="w-full flex items-center gap-3 px-3.5 py-2.5 text-xs text-red-300 hover:bg-white/10 rounded-lg"><LogOut className="w-4 h-4" />Выйти</button>
             </div>
           </motion.div>

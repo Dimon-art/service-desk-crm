@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   CheckCircle,
   XCircle,
@@ -9,6 +9,7 @@ import {
   Loader2,
 } from 'lucide-react';
 import { SupportRequest } from '../types';
+import { usePolling } from '../usePolling';
 import { getStatusLabel } from '../statusLabels';
 
 interface RequesterViewProps {
@@ -22,48 +23,55 @@ export default function RequesterView({ requestId, accessToken }: RequesterViewP
   const [error, setError] = useState<string | null>(null);
   const [comment, setComment] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [successMessage, setSuccessMessage] = useState<string | null>(null);
+  const [success, setSuccess] = useState<{ status: SupportRequest['status']; message: string } | null>(null);
 
-  useEffect(() => {
-    const load = async () => {
-      setIsLoading(true);
-      setError(null);
-
-      try {
-        const response = await fetch(
-          `/api/requests/${requestId}?accessToken=${encodeURIComponent(accessToken)}`
-        );
-
-        if (!response.ok) {
-          const data = await response.json().catch(() => ({}));
-          throw new Error(data.error || 'Не удалось загрузить заявку');
-        }
-
-        const data: SupportRequest = await response.json();
-        setRequest(data);
-        setComment('');
-        setSuccessMessage(null);
-      } catch (err: any) {
-        setError(err.message || 'Ошибка загрузки заявки');
-      } finally {
-        setIsLoading(false);
+  const version = useRef(0);
+  const sending = useRef(false);
+  const [draftVersion, setDraftVersion] = useState<string | null>(null);
+  const conflict = Boolean(comment.trim() && draftVersion && request?.updated_at !== draftVersion);
+  const refresh = usePolling(true, async signal => {
+    if (sending.current) return;
+    const revision = version.current;
+    const current = () => !signal.aborted && version.current === revision;
+    try {
+      const response = await fetch(
+        `/api/requests/${requestId}?accessToken=${encodeURIComponent(accessToken)}`,
+        { signal, cache: 'no-store', credentials: 'omit' },
+      );
+      if (!current()) return;
+      if (response.status === 403 || response.status === 404) {
+        setRequest(null);
+        setSuccess(null);
+        throw new Error('Ссылка недействительна или заявка недоступна.');
       }
-    };
-
-    load();
-  }, [requestId, accessToken]);
+      if (!response.ok) throw new Error('Не удалось обновить заявку.');
+      const data: SupportRequest = await response.json();
+      if (current()) {
+        setRequest(data);
+        setSuccess(previous => previous?.status === data.status ? previous : null);
+        setError(null);
+      }
+    } catch (err) {
+      if (current()) setError(err instanceof Error ? err.message : 'Ошибка загрузки заявки');
+    } finally {
+      if (current()) setIsLoading(false);
+    }
+  });
 
   const handleResponse = async (decision?: 'confirmed' | 'rejected') => {
-    if (isSubmitting || (!decision && !comment.trim())) return;
+    if (sending.current || !request || (!decision && (conflict || !comment.trim()))) return;
+    sending.current = true;
+    version.current++;
     setIsSubmitting(true);
     setError(null);
-    setSuccessMessage(null);
+    setSuccess(null);
 
     try {
       const response = await fetch(`/api/requests/${requestId}/requester-response`, {
         method: 'POST',
+        credentials: 'omit',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ accessToken, ...(decision ? { decision } : { comment }) }),
+        body: JSON.stringify({ accessToken, expectedUpdatedAt: request.updated_at, ...(decision ? { decision } : { comment }) }),
       });
 
       if (!response.ok) {
@@ -74,15 +82,22 @@ export default function RequesterView({ requestId, accessToken }: RequesterViewP
       const updated: SupportRequest = await response.json();
       setRequest(updated);
       setComment('');
+      setDraftVersion(null);
       const decisionMessages = {
         confirmed: 'Результат подтверждён. Руководитель закроет заявку.',
         rejected: 'Заявка возвращена в работу.',
       };
-      setSuccessMessage(decision ? decisionMessages[decision] : 'Дополнительная информация отправлена.');
+      setSuccess({
+        status: updated.status,
+        message: decision ? decisionMessages[decision] : 'Дополнительная информация отправлена.',
+      });
     } catch (err: any) {
       setError(err.message || 'Ошибка отправки ответа');
     } finally {
+      sending.current = false;
+      version.current++;
       setIsSubmitting(false);
+      refresh();
     }
   };
 
@@ -101,6 +116,7 @@ export default function RequesterView({ requestId, accessToken }: RequesterViewP
           <AlertCircle className="w-10 h-10 text-[#D84A5A] mx-auto mb-4" />
           <h1 className="text-lg font-bold mb-2">Заявка недоступна</h1>
           <p className="text-sm text-slate-500">{error}</p>
+          <a href="/" className="mt-3 inline-block underline">На главную</a>
         </div>
       </div>
     );
@@ -122,6 +138,7 @@ export default function RequesterView({ requestId, accessToken }: RequesterViewP
             <p className="text-[10px] text-slate-400 uppercase">Портал заявителя • #{request.id}</p>
           </div>
         </div>
+        <a href="/" className="max-w-3xl mx-auto block mt-2 text-xs underline">На главную</a>
       </header>
 
       <main className="max-w-3xl mx-auto p-6 space-y-5">
@@ -132,7 +149,7 @@ export default function RequesterView({ requestId, accessToken }: RequesterViewP
               {getStatusLabel(request.status)}
             </span>
           </div>
-          <p className="text-sm whitespace-pre-wrap bg-slate-50 p-4 rounded-xl">{request.description}</p>
+          <p className="text-sm whitespace-pre-wrap break-words bg-slate-50 p-4 rounded-xl">{request.description}</p>
           {request.status === 'closed' && (
             <div className="bg-emerald-50 border border-emerald-100 rounded-xl p-4 space-y-2">
               <div className="flex items-center gap-2 text-sm font-bold text-emerald-800">
@@ -157,7 +174,7 @@ export default function RequesterView({ requestId, accessToken }: RequesterViewP
             </div>
           )}
           {request.requester_comment && (
-            <div className="bg-slate-50 border rounded-xl p-4 text-sm whitespace-pre-wrap">
+            <div className="bg-slate-50 border rounded-xl p-4 text-sm whitespace-pre-wrap break-words">
               <h3 className="font-bold mb-2">Ваш ответ</h3>
               {request.requester_comment}
             </div>
@@ -172,10 +189,10 @@ export default function RequesterView({ requestId, accessToken }: RequesterViewP
           <div className="bg-red-50 text-red-700 rounded-xl p-4 text-sm">{error}</div>
         )}
 
-        {successMessage && (
+        {success && success.status === request.status && (
           <div className="bg-emerald-50 text-emerald-800 rounded-xl p-4 text-sm flex gap-2">
             <CheckCircle className="w-4 h-4 shrink-0" />
-            {successMessage}
+            {success.message}
           </div>
         )}
 
@@ -208,18 +225,29 @@ export default function RequesterView({ requestId, accessToken }: RequesterViewP
         {needsInfo && (
           <div className="bg-white rounded-2xl p-6 shadow-md border space-y-4">
             <label htmlFor="requester-comment" className="block font-bold">Дополнительная информация</label>
+            {conflict && (
+              <p role="alert" className="text-sm text-amber-800">
+                Заявка изменилась. Проверьте новый запрос.{' '}
+                <button type="button" className="underline" onClick={() => setDraftVersion(request.updated_at)}>
+                  Продолжить с этим черновиком
+                </button>
+              </p>
+            )}
             <textarea
               id="requester-comment"
               rows={3}
               maxLength={5000}
               disabled={isSubmitting}
               value={comment}
-              onChange={(e) => setComment(e.target.value)}
+              onChange={(e) => {
+                if (!comment.trim()) setDraftVersion(request.updated_at);
+                setComment(e.target.value);
+              }}
               className="w-full px-4 py-3 bg-slate-50 border rounded-xl text-sm"
             />
             <button
               type="button"
-              disabled={isSubmitting || !comment.trim()}
+              disabled={isSubmitting || !comment.trim() || conflict}
               onClick={() => handleResponse()}
               className="px-4 py-3 bg-[#049460] text-white font-bold rounded-xl text-sm disabled:opacity-60"
             >

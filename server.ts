@@ -517,6 +517,27 @@ app.get('/api/requests', async (req, res) => {
   }
 });
 
+app.get('/api/dashboard', requireAuth, (req, res) => {
+  const user: User = (req as any).user;
+  const db = loadDatabase();
+  const active = db.requests.filter(request => canSeeRequest(user, request));
+  const activeIds = new Set(active.map(request => request.id));
+  const archived = [...new Map(
+    db.archived_requests.filter(request => !activeIds.has(request.id) && canSeeRequest(user, request))
+      .map(request => [request.id, request]),
+  ).values()];
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({
+    userId: user.id,
+    requests: active.sort((a, b) => b.id - a.id).map(request => requestForUser(request, user)),
+    archivedCount: archived.length,
+    archivedRequests: user.role === 'manager' ? archived.sort((a, b) => b.id - a.id) : [],
+    team: user.role === 'manager'
+      ? db.users.filter(member => member.role !== 'requester').map(({ id, name, role }) => ({ id, name, role }))
+      : [],
+  });
+});
+
 // ---------- GET archived (manager only) ----------
 app.get('/api/archived-requests', requireManager, async (req, res) => {
   try {
@@ -646,7 +667,7 @@ app.put('/api/requests/:id', requireAuth, async (req, res) => {
   try {
     const user = (req as any).user as User;
     const id = parseInt(req.params.id, 10);
-    const { status, manager_comment, assignee, assignee_id } = req.body || {};
+    const { status, manager_comment, assignee, assignee_id, expectedUpdatedAt } = req.body || {};
 
     const validStatuses = ['new', 'assigned', 'in_progress', 'need_info', 'completed', 'awaiting_confirmation', 'confirmed', 'closed'];
     if (status && !validStatuses.includes(status)) return res.status(400).json({ error: 'Недопустимый статус' });
@@ -666,6 +687,10 @@ app.put('/api/requests/:id', requireAuth, async (req, res) => {
       return res.status(403).json({ error: 'Доступ запрещён' });
     }
 
+    if (expectedUpdatedAt !== undefined && expectedUpdatedAt !== existing.updated_at) {
+      return res.status(409).json({ error: 'Заявка изменилась. Проверьте актуальные данные перед сохранением.' });
+    }
+
     if (status && status !== existing.status) {
       const allowed = getAllowedTransitions(existing.status, user.role);
       if (!allowed.includes(status)) {
@@ -676,7 +701,7 @@ app.put('/api/requests/:id', requireAuth, async (req, res) => {
       }
     }
 
-    const now = new Date().toISOString();
+    const now = new Date(Math.max(Date.now(), (Date.parse(existing.updated_at) || 0) + 1)).toISOString();
     const statusChanged = status && status !== existing.status;
     const updatedStatus = (status || existing.status) as Request['status'];
 
@@ -777,7 +802,7 @@ app.put('/api/requests/:id', requireAuth, async (req, res) => {
 app.post('/api/requests/:id/requester-response', async (req, res) => {
   try {
     const id = parseInt(req.params.id, 10);
-    const { accessToken, comment, decision } = req.body || {};
+    const { accessToken, comment, decision, expectedUpdatedAt } = req.body || {};
     if (typeof accessToken !== 'string' || !accessToken) {
       return res.status(400).json({ error: 'Требуется токен доступа' });
     }
@@ -787,7 +812,11 @@ app.post('/api/requests/:id/requester-response', async (req, res) => {
     if (idx === -1) return res.status(404).json({ error: 'Заявка не найдена' });
     const existing = db.requests[idx];
     if (existing.access_token !== accessToken) return res.status(403).json({ error: 'Неверный токен' });
-    const now = new Date().toISOString();
+    if (expectedUpdatedAt !== undefined && expectedUpdatedAt !== existing.updated_at) {
+      return res.status(409).json({ error: 'Заявка изменилась. Проверьте актуальные данные перед отправкой.' });
+    }
+
+    const now = new Date(Math.max(Date.now(), (Date.parse(existing.updated_at) || 0) + 1)).toISOString();
     if (decision === undefined && existing.status === 'need_info') {
       if (typeof comment !== 'string' || !comment.trim() || comment.length > 5000) {
         return res.status(400).json({ error: 'Введите ответ длиной до 5000 символов.' });
